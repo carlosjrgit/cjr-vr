@@ -6,8 +6,10 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -21,7 +23,11 @@ import kotlin.math.tan
 
 /** 選單項目。數值類用 Stepper：控制器左右鍵調整，視線則看著 − / + 再按鍵。 */
 sealed class MenuItem {
-    data class Button(val label: () -> String, val action: () -> Unit) : MenuItem()
+    data class Button(
+        val label: () -> String,
+        val enabled: () -> Boolean = { true },
+        val action: () -> Unit,
+    ) : MenuItem()
     data class Stepper(
         val label: String,
         val value: () -> String,
@@ -47,10 +53,21 @@ sealed class MenuItem {
         val enabled: () -> Boolean = { true },
         val action: () -> Unit,
     ) : MenuItem()
+
+    /** 影片庫的縮圖卡片：上方顯示影片縮圖，下方顯示小型片名；支援凝視與 Dwell click。 */
+    data class ThumbCard(
+        val title: () -> String,
+        val thumbnail: () -> Bitmap?,
+        val active: () -> Boolean = { false },
+        val action: () -> Unit,
+    ) : MenuItem()
 }
 
 /** 控制列的圖示，用簡單幾何圖形畫，不需要圖示字型或圖檔。 */
-enum class Icon { PLAY, PAUSE, REPLAY, REWIND, FORWARD, PREV, NEXT, RECENTER, SETTINGS, EXIT }
+enum class Icon {
+    PLAY, PAUSE, REPLAY, REWIND, FORWARD, PREV, NEXT, LIBRARY,
+    MODE, MODE_2D, MODE_180, MODE_360, SUBTITLES, RECENTER, SETTINGS, HIDE, EXIT,
+}
 
 /**
  * PANEL：整面文字面板（設定、校正）。
@@ -110,14 +127,26 @@ class VrMenu {
     private var gazeStartSet = false
     private var dirty = true
 
+    // 凝視點擊（dwell click）狀態（僅 GL 執行緒修改）；設定值為 @Volatile 供主執行緒初始化／同步
+    private val dwell = DwellTracker()
+    private var dwellProgress = 0f
+    @Volatile var dwellEnabled = true
+    @Volatile var dwellMs = 1200L
+
     /** 播放狀態等外部文字，任一執行緒都可以設定。 */
     @Volatile var status: String = ""
+
+    private fun resetDwell() {
+        dwell.reset()
+        dwellProgress = 0f
+    }
 
     fun show(p: MenuPage, head: FloatArray) {
         page = p
         layout()
         focus = p.initialFocus
         barReturn = p.initialFocus
+        resetDwell()
         if (!visible) placeInFront(head)
         visible = true
         dirty = true
@@ -129,18 +158,21 @@ class VrMenu {
         layout()
         focus = p.initialFocus
         barReturn = p.initialFocus
+        resetDwell()
         dirty = true
     }
 
     fun hide() {
         visible = false
         page = null
+        resetDwell()
         dirty = true
     }
 
     /** 暫時收起面板，保留目前頁面與焦點（校正時看清楚測試圖樣）。 */
     fun conceal() {
         visible = false
+        resetDwell()
         dirty = true
     }
 
@@ -150,6 +182,7 @@ class VrMenu {
     /** 重新顯示 conceal() 收起的面板，放回視線前方。 */
     fun reveal(head: FloatArray, pitchDeg: Float?) {
         if (page == null) return
+        resetDwell()
         placeInFront(head, pitchDeg)
         visible = true
         dirty = true
@@ -229,6 +262,46 @@ class VrMenu {
                 gazeSeek = seek; dirty = true
             }
         }
+        val curGaze = if (visible && page != null) gazeCell else null
+        val item = curGaze?.let { cells.getOrNull(it)?.item }
+        val targetKind = when (item) {
+            is MenuItem.Button -> if (item.enabled()) DwellTargetKind.BUTTON else DwellTargetKind.NONE
+            is MenuItem.IconButton -> if (item.enabled()) DwellTargetKind.BUTTON else DwellTargetKind.NONE
+            is MenuItem.ThumbCard -> DwellTargetKind.BUTTON
+            is MenuItem.Stepper -> when (gazeZone) {
+                Zone.DEC -> DwellTargetKind.STEPPER_DEC
+                Zone.INC -> DwellTargetKind.STEPPER_INC
+                Zone.NONE -> DwellTargetKind.NONE
+            }
+            is MenuItem.Seek -> if (gazeSeek >= 0f && item.fraction() >= 0f) DwellTargetKind.SEEK else DwellTargetKind.NONE
+            null -> DwellTargetKind.NONE
+        }
+        val tick = dwell.tick(
+            nowMs = SystemClock.uptimeMillis(),
+            enabled = dwellEnabled && visible && page != null,
+            dwellMs = dwellMs,
+            cell = curGaze,
+            kind = targetKind,
+            seekFraction = if (targetKind == DwellTargetKind.SEEK) gazeSeek else -1f,
+        )
+        if (tick.progress != dwellProgress) {
+            dwellProgress = tick.progress
+            dirty = true
+        }
+        if (tick.triggered && item != null) {
+            when (item) {
+                is MenuItem.Button -> if (item.enabled()) item.action()
+                is MenuItem.IconButton -> if (item.enabled()) item.action()
+                is MenuItem.ThumbCard -> item.action()
+                is MenuItem.Stepper -> when (targetKind) {
+                    DwellTargetKind.STEPPER_DEC -> item.dec()
+                    DwellTargetKind.STEPPER_INC -> item.inc()
+                    else -> {}
+                }
+                is MenuItem.Seek -> if (tick.triggerSeekFraction >= 0f) item.seekTo(tick.triggerSeekFraction)
+            }
+            dirty = true
+        }
         // 面板收起時不畫也不上傳貼圖（播放中每秒都會 invalidate）；dirty 留著，下次顯示時再畫
         if (!dirty || !visible) return false
         draw()
@@ -246,8 +319,12 @@ class VrMenu {
             // 上下鍵依閱讀順序走到上一格／下一格：同一列有兩個數值項目時（例如 k1、k2），
             // 左右鍵已經拿去調數值，只有這樣右邊那格才走得到
             NavAction.UP, NavAction.DOWN -> {
-                focus = if (p.style == PageStyle.BAR) barVertical(cur, a == NavAction.UP)
-                    else (focus + if (a == NavAction.UP) -1 else 1).coerceIn(cells.indices)
+                val hasThumbGrid = cells.any { it.item is MenuItem.ThumbCard }
+                focus = when {
+                    p.style == PageStyle.BAR -> barVertical(cur, a == NavAction.UP)
+                    hasThumbGrid -> gridVertical(cur, a == NavAction.UP)
+                    else -> (focus + if (a == NavAction.UP) -1 else 1).coerceIn(cells.indices)
+                }
                 gazeZone = Zone.NONE
             }
             NavAction.LEFT, NavAction.RIGHT -> {
@@ -263,8 +340,9 @@ class VrMenu {
                 }
             }
             NavAction.SELECT -> when (val item = cur.item) {
-                is MenuItem.Button -> item.action()
+                is MenuItem.Button -> if (item.enabled()) item.action()
                 is MenuItem.IconButton -> if (item.enabled()) item.action()
+                is MenuItem.ThumbCard -> item.action()
                 // 視線的 − / + 區只對「視線所在的那一格」有效，避免視線在 A、焦點在 B 時調到 B
                 is MenuItem.Stepper -> when (if (gazeCell == focus) gazeZone else Zone.NONE) {
                     Zone.DEC -> item.dec()
@@ -289,12 +367,19 @@ class VrMenu {
         if (page?.style == PageStyle.BAR && c.item is MenuItem.IconButton) barReturn = focus
     }
 
-    /** 控制列的上下鍵：在進度列與圖示列之間移動；回到圖示列時回到最後一個有焦點的圖示。 */
+    /** 控制列的上下鍵：在進度列與兩排圖示列之間移動；從進度列往下時回到最後聚焦的圖示。 */
     private fun barVertical(cur: Cell, up: Boolean): Int {
         val target = cur.row + if (up) -1 else 1
         val row = cells.withIndex().filter { it.value.row == target }
         if (row.isEmpty()) return focus
-        if (row.any { it.index == barReturn }) return barReturn
+        if (cur.row == 0 && row.any { it.index == barReturn }) return barReturn
+        return row.minBy { abs(it.value.rect.centerX() - cur.rect.centerX()) }.index
+    }
+
+    private fun gridVertical(cur: Cell, up: Boolean): Int {
+        val target = cur.row + if (up) -1 else 1
+        val row = cells.withIndex().filter { it.value.row == target }
+        if (row.isEmpty()) return focus
         return row.minBy { abs(it.value.rect.centerX() - cur.rect.centerX()) }.index
     }
 
@@ -315,98 +400,151 @@ class VrMenu {
     private val titleH = 84f
     private val hintH = 190f
     private val rowH = 82f
+    private val thumbRowH = 266f
     private val gap = 10f
+    private val thumbGap = 14f
     private val seekInset = 24f   // 進度列左右內縮，視線換算與繪製共用
 
-    // 控制列：面板下緣的一條。面板中心就是打開時的視線方向，控制列在它下方，影片中央不被擋住
-    private val barRect = RectF(120f, 585f, 1080f, 990f)
-    private val barPad = 28f
-    private val barSeekTop = barRect.top + 160f
-    private val barSeekH = 70f
-    private val barIconTop = barRect.top + 245f
-    private val barIconH = 100f
+    // 控制列：面板下緣的一塊控制區（進度列 + 兩排大圖示，易於凝視與 Dwell click）
+    private val barRect = RectF(100f, 470f, 1100f, 990f)
+    private val barPad = 24f
+    private val barGap = 10f
+    private val barSeekTop = barRect.top + 146f
+    private val barSeekH = 66f
+    private val barRow1Top = barRect.top + 224f
+    private val barRow2Top = barRect.top + 322f
+    private val barIconH = 88f
 
     private fun layout() {
         val p = page ?: return
         if (p.style == PageStyle.BAR) { layoutBar(p); return }
         val list = ArrayList<Cell>()
-        var y = pad + titleH + hintH
+        val hasThumbs = p.rows.any { row -> row.any { it is MenuItem.ThumbCard } }
+        var y = pad + titleH + if (hasThumbs) 96f else hintH
         p.rows.forEachIndexed { ri, row ->
-            val w = (bmpW - 2 * pad - gap * (row.size - 1)) / row.size
+            val isThumbRow = row.any { it is MenuItem.ThumbCard }
+            val cellGap = if (isThumbRow) thumbGap else gap
+            val h = if (isThumbRow) thumbRowH else rowH
+            val cols = if (isThumbRow) maxOf(row.size, 3) else row.size
+            val w = (bmpW - 2 * pad - cellGap * (cols - 1)) / cols
             row.forEachIndexed { ci, item ->
-                val x = pad + ci * (w + gap)
-                list += Cell(item, RectF(x, y, x + w, y + rowH - gap), ri, ci)
+                val x = pad + ci * (w + cellGap)
+                list += Cell(item, RectF(x, y, x + w, y + h - cellGap), ri, ci)
             }
-            y += rowH
+            y += h
         }
         cells = list
     }
 
-    /** 控制列只有兩列：第一列進度列，第二列圖示。 */
+    /** 控制列：第 0 列進度列，第 1 列播放與影片庫圖示，第 2 列模式／字幕／系統圖示。 */
     private fun layoutBar(p: MenuPage) {
         val list = ArrayList<Cell>()
         val left = barRect.left + barPad
         val inner = barRect.width() - 2 * barPad
         p.rows.forEachIndexed { ri, row ->
-            val top = if (ri == 0) barSeekTop else barIconTop
+            val top = when (ri) {
+                0 -> barSeekTop
+                1 -> barRow1Top
+                else -> barRow2Top + (ri - 2) * (barIconH + barGap)
+            }
             val h = if (ri == 0) barSeekH else barIconH
-            val w = (inner - gap * (row.size - 1)) / row.size
+            val w = (inner - barGap * (row.size - 1)) / row.size
             row.forEachIndexed { ci, item ->
-                val x = left + ci * (w + gap)
+                val x = left + ci * (w + barGap)
                 list += Cell(item, RectF(x, top, x + w, top + h), ri, ci)
             }
         }
         cells = list
     }
 
-    private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 22, 24, 30) }
-    private val cellBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 48, 52, 62) }
-    private val focusBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 40, 98, 180) }
-    private val zoneBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 230, 160, 40) }
-    private val trackBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 90, 95, 108) }
-    private val trackFg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-    private val seekTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; textSize = 30f; textAlign = Paint.Align.CENTER
+    // CJR VR Design Tokens: Dark #2E2D2D, Surface #363535, Elevated #3D3C3C, Active #454444, Accent #FFAC2B
+    private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(242, 46, 45, 45) }
+    private val panelBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 2f; color = Color.rgb(78, 77, 77)
     }
-    private val zoneHintBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(90, 230, 160, 40) }
+    private val cellBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(54, 53, 53) }
+    private val cellBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.5f; color = Color.rgb(78, 77, 77)
+    }
+    private val focusBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(69, 68, 68) }
+    private val focusBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 3f; color = Color.rgb(255, 172, 43)
+    }
+    private val zoneBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 172, 43) }
+    private val trackBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(78, 77, 77) }
+    private val trackFg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 172, 43) }
+    private val seekTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(240, 240, 240); textSize = 30f; textAlign = Paint.Align.CENTER
+    }
+    private val zoneHintBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(72, 255, 172, 43) }
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; textSize = 52f; typeface = Typeface.DEFAULT_BOLD
+        color = Color.rgb(240, 240, 240); textSize = 52f; typeface = Typeface.DEFAULT_BOLD
     }
     private val hintPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(200, 205, 215); textSize = 30f
+        color = Color.rgb(189, 189, 189); textSize = 30f
     }
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; textSize = 38f; textAlign = Paint.Align.CENTER
+        color = Color.rgb(240, 240, 240); textSize = 38f; textAlign = Paint.Align.CENTER
+    }
+    private val disabledTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(102, 102, 102); textSize = 38f; textAlign = Paint.Align.CENTER
     }
     private val barTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; textSize = 34f; typeface = Typeface.DEFAULT_BOLD
+        color = Color.rgb(240, 240, 240); textSize = 34f; typeface = Typeface.DEFAULT_BOLD
     }
     private val barStatusPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(200, 205, 215); textSize = 26f
+        color = Color.rgb(189, 189, 189); textSize = 26f
     }
     private val barLabelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; textSize = 32f; textAlign = Paint.Align.CENTER
+        color = Color.rgb(255, 172, 43); textSize = 30f; textAlign = Paint.Align.CENTER
+    }
+    private val iconBadgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(240, 240, 240); textSize = 26f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER
+    }
+    private val thumbPlaceholderBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(46, 45, 45) }
+    private val thumbActiveBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 4f; color = Color.rgb(255, 172, 43)
+    }
+    private val thumbTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(240, 240, 240); textSize = 20f
+    }
+    private val thumbBadgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 172, 43) }
+    private val thumbBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val clipPath = Path()
+    private val dwellRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 6f; strokeCap = Paint.Cap.ROUND; color = Color.rgb(255, 172, 43)
+    }
+    private val dwellRingDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 6f; strokeCap = Paint.Cap.ROUND; color = Color.rgb(26, 25, 25)
+    }
+    private val accentTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(26, 25, 25); textSize = 38f; textAlign = Paint.Align.CENTER; typeface = Typeface.DEFAULT_BOLD
     }
     private val iconFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val iconStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
     }
-    private val iconOn = Color.WHITE
-    private val iconOff = Color.rgb(100, 104, 115)
+    private val iconOn = Color.rgb(240, 240, 240)
+    private val iconAccent = Color.rgb(255, 172, 43)
+    private val iconOnAccent = Color.rgb(26, 25, 25)
+    private val iconOff = Color.rgb(102, 102, 102)
     private val path = Path()
 
     private fun draw() {
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         val p = page ?: return
         if (p.style == PageStyle.BAR) { drawBar(p); return }
-        canvas.drawRoundRect(RectF(0f, 0f, bmpW.toFloat(), bmpH.toFloat()), 36f, 36f, bg)
+        val panelRect = RectF(1f, 1f, bmpW - 1f, bmpH - 1f)
+        canvas.drawRoundRect(panelRect, 10f, 10f, bg)
+        canvas.drawRoundRect(panelRect, 10f, 10f, panelBorder)
         canvas.drawText(p.title(), pad, pad + 52f, titlePaint)
 
         // 狀態（含錯誤訊息）放在說明前面：超過 5 行時被截掉的是說明，不是錯誤訊息
+        val hasThumbs = p.rows.any { row -> row.any { it is MenuItem.ThumbCard } }
         val hint = listOf(if (p.showStatus) status else "", p.hint())
             .filter { it.isNotBlank() }.joinToString("\n")
         val sl = StaticLayout.Builder.obtain(hint, 0, hint.length, hintPaint, (bmpW - 2 * pad).toInt())
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL).setMaxLines(5)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL).setMaxLines(if (hasThumbs) 2 else 5)
             .setEllipsize(android.text.TextUtils.TruncateAt.END).build()
         canvas.save()
         canvas.translate(pad, pad + titleH)
@@ -415,47 +553,135 @@ class VrMenu {
 
         cells.forEachIndexed { i, c ->
             val focused = i == focus
-            canvas.drawRoundRect(c.rect, 18f, 18f, if (focused) focusBg else cellBg)
+            val enabled = when (val item = c.item) {
+                is MenuItem.Button -> item.enabled()
+                is MenuItem.IconButton -> item.enabled()
+                else -> true
+            }
+            val isFocusedEnabled = focused && enabled
+            canvas.drawRoundRect(c.rect, 8f, 8f, if (isFocusedEnabled) focusBg else cellBg)
+            canvas.drawRoundRect(c.rect, 8f, 8f, if (isFocusedEnabled) focusBorder else cellBorder)
             val baseline = c.rect.centerY() + 13f
             when (val item = c.item) {
-                is MenuItem.Button ->
-                    canvas.drawText(item.label(), c.rect.centerX(), baseline, textPaint)
+                is MenuItem.Button -> {
+                    val tp = if (enabled) textPaint else disabledTextPaint
+                    val label = TextUtils.ellipsize(item.label(), tp, c.rect.width() - 36f, TextUtils.TruncateAt.END).toString()
+                    canvas.drawText(label, c.rect.centerX(), baseline, tp)
+                    if (focused && enabled && gazeCell == i && dwellProgress > 0f) drawDwellRing(c.rect, 0.32f)
+                }
                 is MenuItem.Stepper -> {
                     val zw = c.rect.width() * 0.22f
                     val left = RectF(c.rect.left, c.rect.top, c.rect.left + zw, c.rect.bottom)
                     val right = RectF(c.rect.right - zw, c.rect.top, c.rect.right, c.rect.bottom)
-                    if (focused && gazeCell == i) {
+                    val gazingThis = focused && gazeCell == i
+                    if (gazingThis) {
                         // 視線在中間時按鍵不會有作用：把兩側淡淡標出來，提示要看著 − 或 + 才能調整
-                        canvas.drawRoundRect(left, 18f, 18f, if (gazeZone == Zone.DEC) zoneBg else zoneHintBg)
-                        canvas.drawRoundRect(right, 18f, 18f, if (gazeZone == Zone.INC) zoneBg else zoneHintBg)
+                        canvas.drawRoundRect(left, 8f, 8f, if (gazeZone == Zone.DEC) zoneBg else zoneHintBg)
+                        canvas.drawRoundRect(right, 8f, 8f, if (gazeZone == Zone.INC) zoneBg else zoneHintBg)
                     }
-                    canvas.drawText("−", left.centerX(), baseline, textPaint)
-                    canvas.drawText("+", right.centerX(), baseline, textPaint)
+                    canvas.drawText("−", left.centerX(), baseline, if (gazingThis && gazeZone == Zone.DEC) accentTextPaint else textPaint)
+                    canvas.drawText("+", right.centerX(), baseline, if (gazingThis && gazeZone == Zone.INC) accentTextPaint else textPaint)
                     canvas.drawText("${item.label}  ${item.value()}", c.rect.centerX(), baseline, textPaint)
+                    if (gazingThis && dwellProgress > 0f) {
+                        when (gazeZone) {
+                            Zone.DEC -> drawDwellRing(left, 0.36f, dwellRingDarkPaint)
+                            Zone.INC -> drawDwellRing(right, 0.36f, dwellRingDarkPaint)
+                            Zone.NONE -> {}
+                        }
+                    }
                 }
                 is MenuItem.Seek -> drawSeek(item, c.rect, i)
-                is MenuItem.IconButton -> drawIconCell(item, c.rect)
+                is MenuItem.IconButton -> {
+                    drawIconCell(item, c.rect, focused)
+                    if (focused && enabled && gazeCell == i && dwellProgress > 0f) drawDwellRing(c.rect, 0.42f)
+                }
+                is MenuItem.ThumbCard -> drawThumbCard(item, c.rect, focused, gazeCell == i)
             }
+        }
+    }
+
+    private fun drawThumbCard(item: MenuItem.ThumbCard, rect: RectF, focused: Boolean, gazing: Boolean) {
+        val inset = 10f
+        val thumbH = rect.height() - 60f
+        val thumbRect = RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.top + inset + thumbH)
+
+        // 幾何裁切縮圖區域（小圓角 6px）
+        clipPath.reset()
+        clipPath.addRoundRect(thumbRect, 6f, 6f, Path.Direction.CW)
+        canvas.save()
+        canvas.clipPath(clipPath)
+        val bmp = item.thumbnail()
+        if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+            // 置中裁切（center-crop），保持畫面比例不拉扯
+            val dstAspect = thumbRect.width() / thumbRect.height()
+            val srcAspect = bmp.width.toFloat() / bmp.height.toFloat()
+            val src = if (srcAspect > dstAspect) {
+                val w = (bmp.height * dstAspect).toInt().coerceIn(1, bmp.width)
+                val x = (bmp.width - w) / 2
+                Rect(x, 0, x + w, bmp.height)
+            } else {
+                val h = (bmp.width / dstAspect).toInt().coerceIn(1, bmp.height)
+                val y = (bmp.height - h) / 2
+                Rect(0, y, bmp.width, y + h)
+            }
+            canvas.drawBitmap(bmp, src, thumbRect, thumbBitmapPaint)
+        } else {
+            canvas.drawRect(thumbRect, thumbPlaceholderBg)
+            drawIcon(Icon.PLAY, thumbRect.centerX(), thumbRect.centerY(), 24f, iconOff)
+        }
+        canvas.restore()
+
+        if (item.active()) {
+            canvas.drawRoundRect(rect, 8f, 8f, thumbActiveBorder)
+            val badge = RectF(thumbRect.left + 8f, thumbRect.top + 8f, thumbRect.left + 44f, thumbRect.top + 40f)
+            canvas.drawRoundRect(badge, 4f, 4f, thumbBadgeBg)
+            drawIcon(Icon.PLAY, badge.centerX(), badge.centerY(), 9f, iconOnAccent)
+        }
+
+        // 縮圖下方的小型片名（最多 2 行、置中、過長自動省略）
+        val title = item.title()
+        val textW = (rect.width() - 20f).toInt().coerceAtLeast(1)
+        val titleLayout = StaticLayout.Builder.obtain(title, 0, title.length, thumbTitlePaint, textW)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setMaxLines(2)
+            .setEllipsize(TextUtils.TruncateAt.END)
+            .build()
+        val textAreaTop = thumbRect.bottom + 4f
+        val textAreaH = rect.bottom - textAreaTop - 4f
+        val textY = textAreaTop + ((textAreaH - titleLayout.height) * 0.5f).coerceAtLeast(0f)
+        canvas.save()
+        canvas.translate(rect.left + 10f, textY)
+        titleLayout.draw(canvas)
+        canvas.restore()
+
+        if (focused && gazing && dwellProgress > 0f) {
+            drawDwellRing(thumbRect, 0.28f)
         }
     }
 
     private fun drawSeek(item: MenuItem.Seek, rect: RectF, i: Int) {
         canvas.drawText(item.label(), rect.centerX(), rect.top + 34f, seekTextPaint)
         val bar = RectF(rect.left + seekInset, rect.bottom - 22f, rect.right - seekInset, rect.bottom - 12f)
-        canvas.drawRoundRect(bar, 5f, 5f, trackBg)
+        canvas.drawRoundRect(bar, 3f, 3f, trackBg)
         val frac = item.fraction()
         if (frac >= 0f) {
             val done = RectF(bar.left, bar.top, bar.left + bar.width() * frac.coerceIn(0f, 1f), bar.bottom)
-            canvas.drawRoundRect(done, 5f, 5f, trackFg)
+            canvas.drawRoundRect(done, 3f, 3f, trackFg)
         }
         if (gazeCell == i && gazeSeek >= 0f) {
             val x = bar.left + bar.width() * gazeSeek
             canvas.drawRect(x - 3f, rect.top + 6f, x + 3f, rect.bottom - 6f, zoneBg)
+            if (dwellProgress > 0f && frac >= 0f) {
+                val r = 22f
+                val cy = rect.centerY()
+                canvas.drawArc(RectF(x - r, cy - r, x + r, cy + r), -90f, dwellProgress * 360f, false, dwellRingPaint)
+            }
         }
     }
 
     private fun drawBar(p: MenuPage) {
-        canvas.drawRoundRect(barRect, 28f, 28f, bg)
+        canvas.drawRoundRect(barRect, 10f, 10f, bg)
+        canvas.drawRoundRect(barRect, 10f, 10f, panelBorder)
         val textW = barRect.width() - 2 * barPad
         val title = TextUtils.ellipsize(p.title(), barTitlePaint, textW, TextUtils.TruncateAt.END).toString()
         canvas.drawText(title, barRect.left + barPad, barRect.top + barPad + 34f, barTitlePaint)
@@ -466,7 +692,7 @@ class VrMenu {
             val sl = StaticLayout.Builder.obtain(st, 0, st.length, barStatusPaint, textW.toInt())
                 .setMaxLines(2).setEllipsize(TextUtils.TruncateAt.END).build()
             canvas.save()
-            canvas.translate(barRect.left + barPad, barRect.top + barPad + 52f)
+            canvas.translate(barRect.left + barPad, barRect.top + barPad + 46f)
             sl.draw(canvas)
             canvas.restore()
         }
@@ -475,18 +701,29 @@ class VrMenu {
             val focused = i == focus
             when (val item = c.item) {
                 is MenuItem.Seek -> {
-                    canvas.drawRoundRect(c.rect, 18f, 18f, if (focused) focusBg else cellBg)
+                    canvas.drawRoundRect(c.rect, 8f, 8f, if (focused) focusBg else cellBg)
+                    canvas.drawRoundRect(c.rect, 8f, 8f, if (focused) focusBorder else cellBorder)
                     drawSeek(item, c.rect, i)
                 }
                 is MenuItem.IconButton -> {
-                    if (focused) canvas.drawRoundRect(c.rect, 18f, 18f, focusBg)
-                    drawIconCell(item, c.rect)
+                    val activeFocus = focused && item.enabled()
+                    canvas.drawRoundRect(c.rect, 8f, 8f, if (activeFocus) focusBg else cellBg)
+                    canvas.drawRoundRect(c.rect, 8f, 8f, if (activeFocus) focusBorder else cellBorder)
+                    drawIconCell(item, c.rect, activeFocus)
+                    if (activeFocus && gazeCell == i && dwellProgress > 0f) drawDwellRing(c.rect, 0.42f)
                 }
                 is MenuItem.Button -> {
-                    canvas.drawRoundRect(c.rect, 18f, 18f, if (focused) focusBg else cellBg)
-                    canvas.drawText(item.label(), c.rect.centerX(), c.rect.centerY() + 13f, textPaint)
+                    val enabled = item.enabled()
+                    val activeFocus = focused && enabled
+                    val tp = if (enabled) textPaint else disabledTextPaint
+                    canvas.drawRoundRect(c.rect, 8f, 8f, if (activeFocus) focusBg else cellBg)
+                    canvas.drawRoundRect(c.rect, 8f, 8f, if (activeFocus) focusBorder else cellBorder)
+                    val label = TextUtils.ellipsize(item.label(), tp, c.rect.width() - 32f, TextUtils.TruncateAt.END).toString()
+                    canvas.drawText(label, c.rect.centerX(), c.rect.centerY() + 13f, tp)
+                    if (activeFocus && gazeCell == i && dwellProgress > 0f) drawDwellRing(c.rect, 0.32f)
                 }
                 is MenuItem.Stepper -> {}
+                is MenuItem.ThumbCard -> {}
             }
         }
 
@@ -494,15 +731,28 @@ class VrMenu {
         val fc = cells.getOrNull(focus)
         val fi = fc?.item
         if (fc != null && fi is MenuItem.IconButton) {
-            val label = fi.label()
+            val label = TextUtils.ellipsize(fi.label(), barLabelPaint, textW, TextUtils.TruncateAt.END).toString()
             val half = barLabelPaint.measureText(label) / 2f
             val x = fc.rect.centerX().coerceIn(barRect.left + barPad + half, barRect.right - barPad - half)
-            canvas.drawText(label, x, barIconTop + barIconH + 40f, barLabelPaint)
+            val labelY = (if (p.rows.size > 2) barRow2Top else barRow1Top) + barIconH + 46f
+            canvas.drawText(label, x, labelY, barLabelPaint)
         }
     }
 
-    private fun drawIconCell(item: MenuItem.IconButton, rect: RectF) {
-        drawIcon(item.icon(), rect.centerX(), rect.centerY(), 28f, if (item.enabled()) iconOn else iconOff)
+    private fun drawDwellRing(rect: RectF, radiusRatio: Float, paint: Paint = dwellRingPaint) {
+        val r = minOf(rect.width(), rect.height()) * radiusRatio
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        canvas.drawArc(RectF(cx - r, cy - r, cx + r, cy + r), -90f, dwellProgress * 360f, false, paint)
+    }
+
+    private fun drawIconCell(item: MenuItem.IconButton, rect: RectF, focused: Boolean = false) {
+        val color = when {
+            !item.enabled() -> iconOff
+            focused -> iconAccent
+            else -> iconOn
+        }
+        drawIcon(item.icon(), rect.centerX(), rect.centerY(), 26f, color)
     }
 
     /** s：圖示半徑（像素）。 */
@@ -551,6 +801,47 @@ class VrMenu {
                     canvas.drawLine(cx + dx * s * 0.6f, cy + dy * s * 0.6f, cx + dx * s, cy + dy * s, iconStroke)
                 }
             }
+            Icon.LIBRARY -> {
+                val left = cx - s * 0.85f
+                val right = cx + s * 0.85f
+                val dotR = s * 0.14f
+                for (dy in listOf(-s * 0.52f, 0f, s * 0.52f)) {
+                    canvas.drawCircle(left + dotR, cy + dy, dotR, iconFill)
+                    canvas.drawLine(left + s * 0.48f, cy + dy, right, cy + dy, iconStroke)
+                }
+            }
+            Icon.MODE_2D, Icon.MODE_180, Icon.MODE_360 -> {
+                val badge = when (icon) {
+                    Icon.MODE_2D -> "2D"
+                    Icon.MODE_180 -> "180"
+                    else -> "360"
+                }
+                val rw = s * 1.18f
+                val rh = s * 0.78f
+                canvas.drawRoundRect(RectF(cx - rw, cy - rh, cx + rw, cy + rh), s * 0.22f, s * 0.22f, iconStroke)
+                iconBadgeTextPaint.color = color
+                iconBadgeTextPaint.textSize = if (badge.length <= 2) s * 0.96f else s * 0.86f
+                val fm = iconBadgeTextPaint.fontMetrics
+                val baseline = cy - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText(badge, cx, baseline, iconBadgeTextPaint)
+            }
+            Icon.MODE -> {
+                val rw = s * 0.88f
+                val rh = s * 0.62f
+                canvas.drawRoundRect(RectF(cx - rw, cy - rh, cx + rw, cy + rh), s * 0.16f, s * 0.16f, iconStroke)
+                iconStroke.strokeWidth = s * 0.14f
+                canvas.drawLine(cx - rw * 0.55f, cy - rh * 0.25f, cx + rw * 0.55f, cy - rh * 0.25f, iconStroke)
+                canvas.drawLine(cx - rw * 0.55f, cy + rh * 0.25f, cx + rw * 0.35f, cy + rh * 0.25f, iconStroke)
+            }
+            Icon.SUBTITLES -> {
+                val rw = s * 0.88f
+                val rh = s * 0.62f
+                canvas.drawRoundRect(RectF(cx - rw, cy - rh, cx + rw, cy + rh), s * 0.16f, s * 0.16f, iconStroke)
+                iconStroke.strokeWidth = s * 0.16f
+                // 字幕線在方框下半部，與 MODE 圖示區分
+                canvas.drawLine(cx - rw * 0.58f, cy + rh * 0.12f, cx + rw * 0.58f, cy + rh * 0.12f, iconStroke)
+                canvas.drawLine(cx - rw * 0.42f, cy + rh * 0.46f, cx + rw * 0.42f, cy + rh * 0.46f, iconStroke)
+            }
             Icon.SETTINGS -> {
                 canvas.drawCircle(cx, cy, s * 0.5f, iconStroke)
                 iconStroke.strokeWidth = s * 0.28f
@@ -561,6 +852,13 @@ class VrMenu {
                     val dy = sin(a).toFloat()
                     canvas.drawLine(cx + dx * s * 0.6f, cy + dy * s * 0.6f, cx + dx * s * 0.95f, cy + dy * s * 0.95f, iconStroke)
                 }
+            }
+            Icon.HIDE -> {
+                val w = s * 0.85f
+                val h = s * 0.52f
+                canvas.drawOval(RectF(cx - w, cy - h, cx + w, cy + h), iconStroke)
+                canvas.drawCircle(cx, cy, s * 0.22f, iconFill)
+                canvas.drawLine(cx - s * 0.8f, cy - s * 0.72f, cx + s * 0.8f, cy + s * 0.72f, iconStroke)
             }
             Icon.EXIT -> {
                 val d = s * 0.7f

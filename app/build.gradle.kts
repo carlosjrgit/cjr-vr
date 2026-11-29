@@ -15,7 +15,7 @@ android {
         targetSdk = 37
         // CI 依 git tag 傳入（規則見 docs/development.md）；本機建置沒有傳就用開發版號
         versionCode = providers.gradleProperty("appVersionCode").orNull?.toInt() ?: 1
-        versionName = providers.gradleProperty("appVersionName").orNull ?: "0.0.0-dev"
+        versionName = providers.gradleProperty("appVersionName").orNull ?: "1.0.0"
     }
 
     buildTypes {

@@ -7,6 +7,7 @@ import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.GestureDetector
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -19,6 +20,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -35,14 +37,24 @@ import com.example.vr180.data.ProfileStore
 import com.example.vr180.input.ControllerChoice
 import com.example.vr180.input.ControllerInput
 import com.example.vr180.input.VrAction
+import com.example.vr180.model.CinemaCalib
 import com.example.vr180.model.LensProfile
 import com.example.vr180.model.SceneCalib
+import com.example.vr180.model.SubtitleStyle
 import com.example.vr180.model.VerticalAlignment
 import com.example.vr180.model.displayName
-import com.example.vr180.player.HardwareOnly
+import com.example.vr180.player.AdaptiveVideoCodecSelector
+import com.example.vr180.player.DECODER_LOG_TAG
+import com.example.vr180.player.DecoderErrorReport
+import com.example.vr180.player.DecoderFailureKind
 import com.example.vr180.player.Playlist
+import com.example.vr180.player.ThumbnailLoader
+import com.example.vr180.player.analyzePlaybackError
 import com.example.vr180.player.changeLensAlignment
+import com.example.vr180.player.extractPrimaryVideoFormat
+import com.example.vr180.player.extractVideoFormatInfo
 import com.example.vr180.player.fmtTime
+import com.example.vr180.player.inspectSoftwareFallback
 import com.example.vr180.player.moveLensVertical
 import com.example.vr180.player.seekStepMs
 import com.example.vr180.player.stepsFor
@@ -55,6 +67,8 @@ import com.example.vr180.player.RoutingDataSource
 import com.example.vr180.source.ORIGINAL_LABEL
 import com.example.vr180.source.SidecarIo
 import com.example.vr180.source.SidecarRef
+import com.example.vr180.subtitle.SrtParser
+import com.example.vr180.subtitle.SubtitleCue
 import com.example.vr180.tracking.HeadTracker
 import com.example.vr180.vrui.Icon
 import com.example.vr180.vrui.MenuItem
@@ -64,6 +78,7 @@ import com.example.vr180.vrui.PageStyle
 import com.example.vr180.vrui.VrMenu
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.sqrt
 
@@ -83,6 +98,10 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_PLAYLIST_INDEX = "playlistIndex"    // 在 Playlist.items 裡的位置，-1 = 沒有清單
         private const val CALIB_PANEL_PITCH = -36f
         private const val SEEK_HOLD_INTERVAL_MS = 400L
+        private const val LIBRARY_PAGE_SIZE = 6
+        private const val SUBTITLE_LOG_TAG = "VR180Subs"
+        private const val SUBTITLE_PREVIEW_TEXT =
+            "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
     }
 
     private lateinit var store: ProfileStore
@@ -90,6 +109,7 @@ class PlayerActivity : ComponentActivity() {
     private lateinit var renderer: VrRenderer
     private lateinit var glView: GLSurfaceView
     private lateinit var input: ControllerInput
+    private lateinit var thumbs: ThumbnailLoader
     private var controllerChoice = ControllerChoice.AUTO
     private val menu = VrMenu()
     private val io = Executors.newSingleThreadExecutor()
@@ -97,7 +117,11 @@ class PlayerActivity : ComponentActivity() {
 
     private var player: ExoPlayer? = null
     private lateinit var trackSelector: DefaultTrackSelector
+    private val codecSelector = AdaptiveVideoCodecSelector()
     private var videoSurface: Surface? = null
+    private var currentVideoFormat: Format? = null
+    private var softwareFallbackTried = false
+    private var usingSoftwareFallback = false
 
     private var uris = listOf<String>()
     private var labels = listOf<String>()
@@ -120,6 +144,14 @@ class PlayerActivity : ComponentActivity() {
     @Volatile private var durMs = 0L
     @Volatile private var sceneLoaded = false
     @Volatile private var started = false           // 戴好眼鏡按下開始之前不播放、不置中
+    @Volatile private var cinemaMode = false
+    @Volatile private var video360Mode = false
+    @Volatile private var subtitleCues: List<SubtitleCue> = emptyList()
+    @Volatile private var activeCueText: String = ""
+    @Volatile private var subtitlesEnabled: Boolean = true
+    @Volatile private var subtitleLoadGen: Int = 0
+    @Volatile private var editingSubtitles: Boolean = false
+    @Volatile private var resumeAfterSubCancel: Boolean = false
 
     private val ui = Handler(Looper.getMainLooper())
     private var deviceListener: InputManager.InputDeviceListener? = null
@@ -128,7 +160,10 @@ class PlayerActivity : ComponentActivity() {
             player?.let { p ->
                 val pos = p.currentPosition
                 val dur = p.duration.coerceAtLeast(0L)
-                if (pos / 1000 != posMs / 1000 || dur != durMs) { posMs = pos; durMs = dur; refreshStatus() }
+                val timeChanged = pos / 1000 != posMs / 1000 || dur != durMs
+                if (timeChanged) { posMs = pos; durMs = dur }
+                val cueChanged = updateActiveSubtitle(pos)
+                if (timeChanged || cueChanged) refreshStatus()
             }
             ui.postDelayed(this, 500)
         }
@@ -139,6 +174,9 @@ class PlayerActivity : ComponentActivity() {
     private var replaceMenu = false
     private var lensBeforeEdit: LensProfile? = null
     private var sceneBeforeEdit: SceneCalib? = null
+    private var cinemaBeforeEdit: CinemaCalib? = null
+    private var subtitleBeforeEdit: SubtitleStyle? = null
+    private var libraryPageIndex = 0
     private var aiming = false                      // 「設定正前方」等待使用者按鍵
 
     // ------------------------------------------------------------------ 生命週期
@@ -150,6 +188,9 @@ class PlayerActivity : ComponentActivity() {
         labels = intent.getStringArrayListExtra(EXTRA_LABELS).orEmpty()
         sidecar = SidecarRef.decode(intent.getStringExtra(EXTRA_SIDECAR))
         sidecarIo = SidecarIo(this)
+        thumbs = ThumbnailLoader(this) {
+            if (::glView.isInitialized) glView.queueEvent { menu.invalidate() }
+        }
         videoTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         if (uris.isEmpty()) { finish(); return }
         // 程序被回收後 Playlist 是空的，或已換成別的清單：對不上就當作沒有清單
@@ -157,6 +198,11 @@ class PlayerActivity : ComponentActivity() {
             .takeIf { Playlist.items.getOrNull(it)?.uris == uris } ?: -1
 
         val device = store.loadDevice()
+        val cinema = store.loadCinema()
+        cinemaMode = cinema.enabled
+        // 若兩者同時為 true，Cinema 2D 優先以確保三個模式互斥
+        video360Mode = device.video360Enabled && !cinemaMode
+        subtitlesEnabled = device.subtitlesEnabled
         tracker = HeadTracker(this, display?.rotation ?: Surface.ROTATION_90).apply {
             predictionMs = device.predictionMs
             yawDriftDegPerSec = device.yawDriftDegPerSec
@@ -168,10 +214,15 @@ class PlayerActivity : ComponentActivity() {
             runOnUiThread { videoSurface = s; player?.setVideoSurface(s) }
         }.apply {
             lens = store.loadLenses().active
+            this.cinema = cinema
+            subtitleStyle = device.subtitleStyle
+            mode = activeVideoMode()
             pxPerMm = if (device.pxPerMm > 0f) device.pxPerMm else systemPxPerMm()
             uiF = menu.f; uiR = menu.r; uiU = menu.u; uiHalf = menu.half
             frameHook = { head -> onGlFrame(head) }
         }
+        menu.dwellEnabled = device.dwellEnabled
+        menu.dwellMs = device.dwellMs
 
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
@@ -215,6 +266,7 @@ class PlayerActivity : ComponentActivity() {
             message = getString(R.string.player_no_local_network_permission)
         }
         loadScene()
+        loadSubtitlesAsync()
         createPlayer()
         playVariant(0)
         resumeSavedPosition()
@@ -244,6 +296,7 @@ class PlayerActivity : ComponentActivity() {
         deviceListener?.let { (getSystemService(INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(it) }
         player?.release(); player = null
         if (::renderer.isInitialized) renderer.release()
+        if (::thumbs.isInitialized) thumbs.release()
         io.shutdown()
     }
 
@@ -284,7 +337,7 @@ class PlayerActivity : ComponentActivity() {
                 menu.visible || aiming -> handleOnGl(VrAction.SELECT, fromTap, heldMs)
                 else -> runOnUiThread { playButton() }
             }
-            VrAction.RECENTER -> { tracker.recenter(); replaceMenu = menu.visible }
+            VrAction.RECENTER -> recenterToReticle()
             // 校正頁按選單鍵只收起面板、保留修改，再按一次回到同一頁；放棄修改只有 B 與「取消」
             VrAction.MENU -> when {
                 menu.concealed -> showMenu()
@@ -335,14 +388,31 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    /** GL 執行緒：以目前準星（reticle）方向重新置中，套用於 VR180、360° 與 Cinema 2D。 */
+    private fun recenterToReticle(forceReplaceMenu: Boolean = false) {
+        tracker.recenter()
+        if (cinemaMode && (renderer.cinema.yawDeg != 0f || renderer.cinema.pitchDeg != 0f)) {
+            val centered = renderer.cinema.copy(yawDeg = 0f, pitchDeg = 0f)
+            renderer.cinema = centered
+            io.execute { store.saveCinema(centered) }
+        }
+        if (forceReplaceMenu || menu.visible) replaceMenu = true
+    }
+
     /** GL 執行緒：叫出選單。校正頁被收起時回到那一頁，否則開主選單。 */
     private fun showMenu() {
         if (menu.concealed) menu.reveal(lastHead, CALIB_PANEL_PITCH)
         else menu.show(mainPage, lastHead)
     }
 
+    private fun activeVideoMode() = when {
+        cinemaMode -> VrRenderer.Mode.CINEMA
+        video360Mode -> VrRenderer.Mode.VIDEO_360
+        else -> VrRenderer.Mode.VIDEO
+    }
+
     private fun isCalibPage(p: MenuPage?) =
-        p === lensPage || p === scenePage || p === sceneAdvancedPage || p === aimPage
+        p === lensPage || p === scenePage || p === sceneAdvancedPage || p === aimPage || p === cinemaPage || p === subtitlePage
 
     private val patterns = listOf(VrRenderer.Mode.CENTER, VrRenderer.Mode.NONIUS, VrRenderer.Mode.GRID)
 
@@ -429,8 +499,8 @@ class PlayerActivity : ComponentActivity() {
 
     private fun createPlayer() {
         val renderers = DefaultRenderersFactory(this)
-            .setMediaCodecSelector(HardwareOnly.codecSelector)
-            // 初始化失敗時改試優先順序較低的解碼器。清單來自上面的選擇器，只有硬體解碼器，不會繞到軟體解碼
+            .setMediaCodecSelector(codecSelector)
+            // 初始化失敗時依序改試清單中其他相容解碼器（硬體優先；僅在最後一版且可行時由播放器切換為軟體備援）
             .setEnableDecoderFallback(true)
         trackSelector = DefaultTrackSelector(this)
         val loadControl = DefaultLoadControl.Builder()
@@ -449,14 +519,53 @@ class PlayerActivity : ComponentActivity() {
 
         p.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
-                if (!tracks.containsType(C.TRACK_TYPE_VIDEO) ||
-                    tracks.isTypeSupported(C.TRACK_TYPE_VIDEO, /* allowExceedsCapabilities = */ false)
-                ) return
-                if (isLastVariant()) {
+                if (playerFailed || !tracks.containsType(C.TRACK_TYPE_VIDEO)) return
+                val videoFormat = extractPrimaryVideoFormat(tracks)
+                if (videoFormat != null) {
+                    currentVideoFormat = videoFormat
+                    val info = extractVideoFormatInfo(videoFormat)
+                    Log.i(
+                        DECODER_LOG_TAG,
+                        "Video track: variant=${variantIndex + 1}/${uris.size} " +
+                            "mode=${if (cinemaMode) "Cinema2D" else "VR180"} " +
+                            "swFallback=$usingSoftwareFallback ${info.logSummary()}",
+                    )
+                }
+                if (tracks.isTypeSupported(C.TRACK_TYPE_VIDEO, /* allowExceedsCapabilities = */ false)) return
+                val supportedIfExceeding = tracks.isTypeSupported(C.TRACK_TYPE_VIDEO, /* allowExceedsCapabilities = */ true)
+                if (!isLastVariant() && !usingSoftwareFallback) {
+                    val cause = getString(
+                        if (supportedIfExceeding) R.string.player_decoder_cause_resolution
+                        else R.string.player_decoder_cause_codec,
+                    )
+                    fallback(cause)
+                } else if (supportedIfExceeding) {
+                    Log.w(
+                        DECODER_LOG_TAG,
+                        "Video track exceeds declared decoder capabilities on last variant; trying anyway: " +
+                            (videoFormat?.let(::extractVideoFormatInfo)?.logSummary() ?: "unknown"),
+                    )
                     message = getString(R.string.player_exceeds_decoder)
                     refreshStatus()
                 } else {
-                    fallback(getString(R.string.player_decoder_unsupported))
+                    val codecCause = getString(R.string.player_decoder_cause_codec)
+                    if (!usingSoftwareFallback && !softwareFallbackTried &&
+                        trySoftwareFallback(videoFormat, codecCause)
+                    ) {
+                        return
+                    }
+                    val detail = videoFormat?.let(::extractVideoFormatInfo)?.shortSummary()
+                        ?.takeIf { it.isNotBlank() } ?: codecCause
+                    Log.e(
+                        DECODER_LOG_TAG,
+                        "No compatible video decoder for track: variant=${variantIndex + 1}/${uris.size} " +
+                            "swFallback=$usingSoftwareFallback ${videoFormat?.let(::extractVideoFormatInfo)?.logSummary() ?: "unknown"}",
+                    )
+                    message = getString(R.string.player_error_codec_unsupported, detail)
+                    playerFailed = true
+                    player?.stop()
+                    refreshStatus()
+                    glView.queueEvent { if (!menu.visible) showMenu() }
                 }
             }
 
@@ -466,9 +575,24 @@ class PlayerActivity : ComponentActivity() {
                     PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
                     PlaybackException.ERROR_CODE_DECODING_FAILED,
                     PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
-                        fallback(error.errorCodeName)
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> {
+                        val report = analyzePlaybackError(this@PlayerActivity, error, currentVideoFormat)
+                        Log.e(
+                            DECODER_LOG_TAG,
+                            "variant=${variantIndex + 1}/${uris.size} mode=${if (cinemaMode) "Cinema2D" else "VR180"} " +
+                                "swFallback=$usingSoftwareFallback ${report.toLogString()}",
+                            error,
+                        )
+                        when {
+                            report.isAudio -> failDecoder(report)
+                            !isLastVariant() && !usingSoftwareFallback -> fallback(decoderCauseText(report.kind))
+                            !softwareFallbackTried && !usingSoftwareFallback &&
+                                trySoftwareFallback(report.format ?: currentVideoFormat, decoderCauseText(report.kind)) -> {}
+                            else -> failDecoder(report)
+                        }
+                    }
                     else -> {
+                        Log.e(DECODER_LOG_TAG, "Playback error: code=${error.errorCodeName}(${error.errorCode})", error)
                         playerFailed = true
                         message = playbackErrorText(error)
                         refreshStatus()
@@ -493,7 +617,14 @@ class PlayerActivity : ComponentActivity() {
             }
 
             override fun onVideoSizeChanged(size: VideoSize) {
-                if (size.width > 0) { videoSize = "${size.width}×${size.height}"; refreshStatus() }
+                if (size.width > 0 && size.height > 0) {
+                    videoSize = "${size.width}×${size.height}"
+                    if (cinemaMode) {
+                        renderer.videoAspect =
+                            (size.width.toFloat() * size.pixelWidthHeightRatio) / size.height.toFloat()
+                    }
+                    refreshStatus()
+                }
             }
 
             override fun onRenderedFirstFrame() {
@@ -509,6 +640,12 @@ class PlayerActivity : ComponentActivity() {
                 initializedTimestampMs: Long,
                 initializationDurationMs: Long,
             ) {
+                Log.i(
+                    DECODER_LOG_TAG,
+                    "Video decoder initialized: decoder=$decoderName initMs=$initializationDurationMs " +
+                        "swFallback=$usingSoftwareFallback mode=${if (cinemaMode) "Cinema2D" else "VR180"} " +
+                        (currentVideoFormat?.let(::extractVideoFormatInfo)?.logSummary() ?: ""),
+                )
                 this@PlayerActivity.decoderName = decoderName
                 refreshStatus()
             }
@@ -518,9 +655,16 @@ class PlayerActivity : ComponentActivity() {
     }
 
     /** keepFrame：切換影片或降版時保留上一個畫面直到新的第一幀，不先變黑（避免閃一下）。 */
-    private fun playVariant(i: Int, keepFrame: Boolean = false) {
+    private fun playVariant(i: Int, keepFrame: Boolean = false, allowSoftware: Boolean = false) {
         val p = player ?: return
         variantIndex = i
+        usingSoftwareFallback = allowSoftware
+        codecSelector.allowSoftwareFallback = allowSoftware
+        if (!allowSoftware) {
+            softwareFallbackTried = false
+            currentVideoFormat = null
+            if (i > 0 && subtitleCues.isEmpty()) loadSubtitlesAsync(uris.getOrNull(i))
+        }
         // 解碼器宣告的上限常比實際能力保守（例如宣告 8K30，實際解得了 8K60）。
         // 還有較低版本時照宣告降版；已是最後一個版本就照樣嘗試，真的解不了會走 onPlayerError。
         trackSelector.setParameters(
@@ -558,13 +702,64 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    /** 僅在最後一版硬解失敗時評估軟體解碼：有相容軟體解碼器且解析度／像素率可行才啟用。 */
+    private fun trySoftwareFallback(format: Format?, shortCause: String): Boolean {
+        softwareFallbackTried = true
+        val eval = inspectSoftwareFallback(this, format, isAudioError = false)
+        if (!eval.viable) return false
+        Log.w(
+            DECODER_LOG_TAG,
+            "Switching to software fallback on last variant: cause=$shortCause candidates=${eval.candidateNames}",
+        )
+        val pos = player?.currentPosition ?: 0L
+        message = getString(R.string.player_fallback_software, shortCause)
+        playVariant(variantIndex, keepFrame = true, allowSoftware = true)
+        if (pos > 0) player?.seekTo(pos)
+        return true
+    }
+
+    private fun failDecoder(report: DecoderErrorReport) {
+        message = decoderErrorText(report)
+        playerFailed = true
+        player?.stop()
+        refreshStatus()
+        glView.queueEvent { if (!menu.visible) showMenu() }
+    }
+
+    private fun decoderCauseText(kind: DecoderFailureKind): String = getString(
+        when (kind) {
+            DecoderFailureKind.CODEC_UNSUPPORTED -> R.string.player_decoder_cause_codec
+            DecoderFailureKind.RESOLUTION_OR_RATE_EXCEEDED -> R.string.player_decoder_cause_resolution
+            DecoderFailureKind.DECODER_INIT_FAILED -> R.string.player_decoder_cause_init
+            DecoderFailureKind.DECODING_FAILED -> R.string.player_decoder_cause_decoding
+            DecoderFailureKind.AUDIO_DECODER_FAILED -> R.string.player_decoder_cause_init
+        }
+    )
+
+    private fun decoderErrorText(report: DecoderErrorReport): String {
+        val detail = report.detailSummary()
+        return when (report.kind) {
+            DecoderFailureKind.CODEC_UNSUPPORTED ->
+                getString(R.string.player_error_codec_unsupported, detail)
+            DecoderFailureKind.RESOLUTION_OR_RATE_EXCEEDED ->
+                getString(R.string.player_error_resolution_unsupported, detail)
+            DecoderFailureKind.DECODER_INIT_FAILED ->
+                getString(R.string.player_error_decoder_init_failed, detail)
+            DecoderFailureKind.DECODING_FAILED ->
+                getString(R.string.player_error_decoding_failed, detail)
+            DecoderFailureKind.AUDIO_DECODER_FAILED ->
+                getString(R.string.player_error_audio_decoder_failed, detail)
+        }
+    }
+
     /** 主選單的播放鍵：依狀態是播放／暫停、重試或重播。 */
     private fun playButton() {
         val p = player ?: return
         when {
             playerFailed -> {
                 val pos = p.currentPosition
-                playerFailed = false; failedVariant = -1; message = ""
+                playerFailed = false; failedVariant = -1; softwareFallbackTried = false; usingSoftwareFallback = false
+                codecSelector.allowSoftwareFallback = false; message = ""
                 playVariant(variantIndex)
                 if (pos > 0) p.seekTo(pos)
             }
@@ -599,16 +794,25 @@ class PlayerActivity : ComponentActivity() {
             refreshStatus()
             return
         }
-        val item = items[i]
+        selectVideo(i)
+    }
+
+    /** 主執行緒：切換播放清單中的指定索引影片（供上一支／下一支與 VR 影片庫共用）。 */
+    private fun selectVideo(i: Int) {
+        val items = Playlist.items
+        val item = items.getOrNull(i) ?: return
         saveCurrentPosition()
         playlistIndex = i
         uris = item.uris
         labels = item.labels
         sidecar = SidecarRef.decode(item.sidecar)
         videoTitle = item.title
-        failedVariant = -1; playerFailed = false; playerEnded = false; message = ""
+        failedVariant = -1; playerFailed = false; playerEnded = false
+        softwareFallbackTried = false; usingSoftwareFallback = false
+        codecSelector.allowSoftwareFallback = false; currentVideoFormat = null; message = ""
         sceneLoaded = false
         loadScene()
+        loadSubtitlesAsync()
         playVariant(0, keepFrame = true)
         resumeSavedPosition()
     }
@@ -676,15 +880,74 @@ class PlayerActivity : ComponentActivity() {
             if (message.isNotBlank()) append(message).append('\n')
             // 時間顯示在控制列的進度列上，這裡不重複
             val parts = ArrayList<String>()
+            if (cinemaMode) parts += getString(R.string.player_mode_cinema)
+            else if (video360Mode) parts += getString(R.string.player_mode_360)
+            if (subtitlesEnabled && activeCueText.isNotBlank()) parts += getString(R.string.player_subs_active)
             if (buffering) parts += getString(R.string.player_status_loading)
             if (label.isNotBlank()) parts += getString(R.string.player_status_variant, label, variantIndex + 1, uris.size)
             parts += videoSize
             parts += getString(R.string.player_status_decoder, decoderName)
             parts += getString(R.string.player_status_controller, controllerName)
-            if (::renderer.isInitialized && renderer.scene != SceneCalib()) parts += getString(R.string.player_status_scene_applied)
+            if (!cinemaMode && ::renderer.isInitialized && renderer.scene != SceneCalib()) {
+                parts += getString(R.string.player_status_scene_applied)
+            }
             append(parts.filter { it.isNotBlank() }.joinToString(" · "))
         }
         if (::glView.isInitialized) glView.queueEvent { menu.invalidate() }
+    }
+
+    // ------------------------------------------------------------------ 字幕載入與切換
+
+    private fun loadSubtitlesAsync(videoUri: String? = uris.getOrNull(variantIndex)) {
+        val ref = sidecar
+        val gen = ++subtitleLoadGen
+        subtitleCues = emptyList()
+        activeCueText = ""
+        if (::renderer.isInitialized && !editingSubtitles) renderer.subtitleText = ""
+        if (ref == null && videoUri.isNullOrBlank()) return
+        io.execute {
+            val matched = runCatching { sidecarIo.readMatchingSubtitleBytes(videoUri, ref) }.getOrNull()
+            val cues = if (matched != null) SrtParser.parse(decodeWithFallback(matched.second)) else emptyList()
+            Log.i(
+                SUBTITLE_LOG_TAG,
+                "Subtitles lookup: video=$videoUri matched=${matched?.first ?: "none"} cues=${cues.size}",
+            )
+            if (subtitleLoadGen != gen) return@execute
+            subtitleCues = cues
+            runOnUiThread {
+                if (subtitleLoadGen != gen) return@runOnUiThread
+                updateActiveSubtitle(player?.currentPosition ?: posMs)
+                refreshStatus()
+            }
+        }
+    }
+
+    private fun decodeWithFallback(raw: ByteArray): String {
+        val utf8 = String(raw, Charsets.UTF_8)
+        if (!utf8.contains('\uFFFD')) return utf8
+        return String(raw, Charsets.ISO_8859_1)
+    }
+
+    private fun updateActiveSubtitle(pos: Long): Boolean {
+        val cue = subtitleCues.firstOrNull { it.startMs <= pos && pos < it.endMs }
+        val nextText = cue?.text ?: ""
+        if (nextText == activeCueText) return false
+        activeCueText = nextText
+        if (::renderer.isInitialized && !editingSubtitles) {
+            renderer.subtitleText = if (subtitlesEnabled) activeCueText else ""
+        }
+        return true
+    }
+
+    /** GL 執行緒：切換字幕顯示並持久化。 */
+    private fun toggleSubtitles() {
+        val next = !subtitlesEnabled
+        subtitlesEnabled = next
+        if (!editingSubtitles) {
+            renderer.subtitleText = if (next) activeCueText else ""
+        }
+        io.execute { store.saveDevice(store.loadDevice().copy(subtitlesEnabled = next)) }
+        runOnUiThread { refreshStatus() }
     }
 
     // ------------------------------------------------------------------ 場景校正存取
@@ -722,7 +985,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun closeMenu() {
         menu.hide()
-        renderer.mode = VrRenderer.Mode.VIDEO
+        renderer.mode = activeVideoMode()
         renderer.guide = false
         aiming = false
     }
@@ -732,6 +995,12 @@ class PlayerActivity : ComponentActivity() {
         when (menu.page) {
             lensPage -> lensBeforeEdit?.let { renderer.lens = it }
             scenePage, sceneAdvancedPage, aimPage -> sceneBeforeEdit?.let { renderer.scene = it }
+            cinemaPage -> cinemaBeforeEdit?.let { renderer.cinema = it }
+            subtitlePage -> {
+                subtitleBeforeEdit?.let { renderer.subtitleStyle = it }
+                editingSubtitles = false
+                renderer.subtitleText = if (subtitlesEnabled) activeCueText else ""
+            }
             else -> return
         }
         message = getString(R.string.player_calib_discarded)
@@ -785,6 +1054,7 @@ class PlayerActivity : ComponentActivity() {
                         },
                     ),
                 ),
+                // 第 1 排：播放控制與影片庫（6 顆大按鈕）
                 listOf(
                     MenuItem.IconButton({ Icon.PREV }, { getString(R.string.player_prev_video) }, { hasNeighbor(-1) }) {
                         runOnUiThread { switchVideo(-1) }
@@ -815,11 +1085,31 @@ class PlayerActivity : ComponentActivity() {
                     MenuItem.IconButton({ Icon.NEXT }, { getString(R.string.player_next_video) }, { hasNeighbor(1) }) {
                         runOnUiThread { switchVideo(1) }
                     },
+                    MenuItem.IconButton({ Icon.LIBRARY }, { getString(R.string.player_library) }) {
+                        openLibrary()
+                    },
+                ),
+                // 第 2 排：互動模式（2D/180/360）、字幕、置中、設定、隱藏介面、離開（6 顆大按鈕）
+                listOf(
+                    MenuItem.IconButton(
+                        icon = { currentModeIcon() },
+                        label = { currentModeLabel() },
+                    ) { cycleVideoMode() },
+                    MenuItem.IconButton(
+                        icon = { Icon.SUBTITLES },
+                        label = {
+                            getString(if (subtitlesEnabled) R.string.player_subs_on else R.string.player_subs_off)
+                        },
+                        enabled = { subtitleCues.isNotEmpty() },
+                    ) { toggleSubtitles() },
                     MenuItem.IconButton({ Icon.RECENTER }, { getString(R.string.player_recenter) }) {
-                        tracker.recenter(); replaceMenu = true
+                        recenterToReticle(forceReplaceMenu = true)
                     },
                     MenuItem.IconButton({ Icon.SETTINGS }, { getString(R.string.player_settings) }) {
                         menu.open(settingsPage)
+                    },
+                    MenuItem.IconButton({ Icon.HIDE }, { getString(R.string.player_hide_ui) }) {
+                        closeMenu()
                     },
                     MenuItem.IconButton({ Icon.EXIT }, { getString(R.string.player_exit) }) {
                         runOnUiThread { finish() }
@@ -829,8 +1119,77 @@ class PlayerActivity : ComponentActivity() {
             onBack = { closeMenu() },
             showStatus = true,
             style = PageStyle.BAR,
-            // 進度列是第 0 格，播放鍵是圖示列的第 3 個：打開選單就按確認仍然是播放／暫停
+            // 進度列是第 0 格，播放鍵是第 1 排圖示列的第 3 個：打開選單就按確認仍然是播放／暫停
             initialFocus = 3,
+        )
+    }
+
+    // ---- VR 影片庫（可直接凝視點擊／分頁捲動切換同資料夾內任意影片）----
+
+    private fun openLibrary() {
+        val count = Playlist.items.size
+        val maxPage = ((count - 1).coerceAtLeast(0)) / LIBRARY_PAGE_SIZE
+        libraryPageIndex = (playlistIndex.coerceAtLeast(0) / LIBRARY_PAGE_SIZE).coerceIn(0, maxPage)
+        menu.open(buildLibraryPage())
+    }
+
+    private fun buildLibraryPage(): MenuPage {
+        val items = Playlist.items
+        val total = items.size
+        val totalPages = ((total + LIBRARY_PAGE_SIZE - 1) / LIBRARY_PAGE_SIZE).coerceAtLeast(1)
+        val pageIdx = libraryPageIndex.coerceIn(0, totalPages - 1)
+        libraryPageIndex = pageIdx
+        val start = pageIdx * LIBRARY_PAGE_SIZE
+        val end = (start + LIBRARY_PAGE_SIZE).coerceAtMost(total)
+
+        val rows = ArrayList<List<MenuItem>>()
+        if (total == 0) {
+            rows += listOf(MenuItem.Button({ getString(R.string.player_library_empty) }, enabled = { false }) {})
+        } else {
+            // 每頁最多 2 排 × 3 欄 = 6 張影片縮圖卡片
+            val pageIndices = (start until end).toList()
+            for (chunk in pageIndices.chunked(3)) {
+                rows += chunk.map { idx ->
+                    val item = items[idx]
+                    MenuItem.ThumbCard(
+                        title = { item.title },
+                        thumbnail = { thumbs.get(item.uris) },
+                        active = { idx == playlistIndex },
+                    ) {
+                        closeMenu()
+                        runOnUiThread {
+                            if (idx != playlistIndex) selectVideo(idx)
+                            player?.play()
+                        }
+                    }
+                }
+            }
+        }
+        val navRow = ArrayList<MenuItem>()
+        if (totalPages > 1) {
+            navRow += MenuItem.Button({ getString(R.string.player_library_prev_page) }, enabled = { libraryPageIndex > 0 }) {
+                libraryPageIndex = (libraryPageIndex - 1).coerceAtLeast(0)
+                menu.open(buildLibraryPage())
+            }
+        }
+        navRow += MenuItem.Button({ getString(R.string.player_back) }) { menu.open(mainPage) }
+        if (totalPages > 1) {
+            navRow += MenuItem.Button({ getString(R.string.player_library_next_page) }, enabled = { libraryPageIndex + 1 < totalPages }) {
+                libraryPageIndex = (libraryPageIndex + 1).coerceAtMost(totalPages - 1)
+                menu.open(buildLibraryPage())
+            }
+        }
+        rows += navRow
+
+        return MenuPage(
+            title = { getString(R.string.player_library_title) },
+            hint = {
+                if (total == 0) getString(R.string.player_no_playlist)
+                else getString(R.string.player_library_hint, pageIdx + 1, totalPages, total)
+            },
+            rows = rows,
+            onBack = { menu.open(mainPage) },
+            initialFocus = 0,
         )
     }
 
@@ -839,15 +1198,92 @@ class PlayerActivity : ComponentActivity() {
             title = { getString(R.string.player_settings_title) },
             hint = { getString(R.string.player_settings_hint) },
             rows = listOf(
+                listOf(MenuItem.Button({ currentModeLabel() }) { cycleVideoMode() }),
                 listOf(MenuItem.Button({ getString(R.string.player_lens_calibration) }) { openLens() }),
-                listOf(MenuItem.Button({ getString(R.string.player_video_calibration) }) { openScene() }),
+                listOf(MenuItem.Button({
+                    getString(if (cinemaMode) R.string.player_cinema_settings else R.string.player_video_calibration)
+                }) { if (cinemaMode) openCinema() else openScene() }),
                 listOf(MenuItem.Button({
                     getString(if (tracker.fullRecenter) R.string.player_recenter_full else R.string.player_recenter_horizontal)
                 }) { toggleFullRecenter() }),
+                listOf(MenuItem.Button({
+                    getString(if (menu.dwellEnabled) R.string.player_dwell_on else R.string.player_dwell_off)
+                }) {
+                    val next = !menu.dwellEnabled
+                    menu.dwellEnabled = next
+                    io.execute { store.saveDevice(store.loadDevice().copy(dwellEnabled = next)) }
+                    runOnUiThread { refreshStatus() }
+                }),
+                listOf(MenuItem.Stepper(
+                    getString(R.string.player_dwell_time),
+                    value = { "%.1f s".format(menu.dwellMs / 1000f) },
+                    dec = {
+                        val next = (menu.dwellMs - 200L).coerceAtLeast(800L)
+                        menu.dwellMs = next
+                        io.execute { store.saveDevice(store.loadDevice().copy(dwellMs = next)) }
+                    },
+                    inc = {
+                        val next = (menu.dwellMs + 200L).coerceAtMost(2000L)
+                        menu.dwellMs = next
+                        io.execute { store.saveDevice(store.loadDevice().copy(dwellMs = next)) }
+                    },
+                )),
+                listOf(MenuItem.Button({ getString(R.string.player_subtitle_settings) }) { openSubtitleConfig() }),
                 listOf(MenuItem.Button({ getString(R.string.player_back) }) { menu.open(mainPage) }),
             ),
             onBack = { menu.open(mainPage) },
         )
+    }
+
+    private fun currentModeIcon(): Icon = when {
+        cinemaMode -> Icon.MODE_2D
+        video360Mode -> Icon.MODE_360
+        else -> Icon.MODE_180
+    }
+
+    private fun currentModeLabel(): String = getString(
+        when {
+            cinemaMode -> R.string.player_mode_switch_cinema
+            video360Mode -> R.string.player_mode_switch_360
+            else -> R.string.player_mode_switch_vr180
+        }
+    )
+
+    /** GL 執行緒：依序循環 VR180 → 360° → Cinema 2D → VR180 並持久化。 */
+    private fun cycleVideoMode() {
+        when {
+            cinemaMode -> {
+                cinemaMode = false
+                video360Mode = false
+            }
+            video360Mode -> {
+                video360Mode = false
+                cinemaMode = true
+            }
+            else -> {
+                video360Mode = true
+            }
+        }
+        val nextCinema = cinemaMode
+        val next360 = video360Mode
+        val updated = renderer.cinema.copy(enabled = nextCinema)
+        renderer.cinema = updated
+        renderer.mode = activeVideoMode()
+        io.execute {
+            store.saveCinema(updated)
+            store.saveDevice(store.loadDevice().copy(video360Enabled = next360))
+        }
+        runOnUiThread {
+            if (nextCinema) {
+                player?.videoSize?.let { s ->
+                    if (s.width > 0 && s.height > 0) {
+                        renderer.videoAspect =
+                            (s.width.toFloat() * s.pixelWidthHeightRatio) / s.height.toFloat()
+                    }
+                }
+            }
+            refreshStatus()
+        }
     }
 
     /** GL 執行緒：切換置中方式，記住並馬上用新方式重新置中。 */
@@ -860,11 +1296,164 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun backToMain() {
-        renderer.mode = VrRenderer.Mode.VIDEO
+        renderer.mode = activeVideoMode()
         renderer.guide = false
         aiming = false
         menu.open(mainPage)
         menu.placeInFront(lastHead)
+    }
+
+    // ---- 字幕外觀設定（字體大小與位置）----
+
+    private fun openSubtitleConfig() {
+        subtitleBeforeEdit = renderer.subtitleStyle
+        editingSubtitles = true
+        renderer.subtitleText = SUBTITLE_PREVIEW_TEXT
+        runOnUiThread {
+            resumeAfterSubCancel = player?.isPlaying == true
+            player?.pause()
+        }
+        menu.open(subtitlePage)
+        menu.placeInFront(lastHead, CALIB_PANEL_PITCH)
+    }
+
+    private fun adjustSubtitleFont(delta: Float) {
+        val cur = renderer.subtitleStyle
+        renderer.subtitleStyle = cur.copy(
+            fontSize = (cur.fontSize + delta).coerceIn(SubtitleStyle.MIN_FONT_SIZE, SubtitleStyle.MAX_FONT_SIZE),
+        )
+    }
+
+    private fun moveSubtitle(dx: Float, dy: Float) {
+        val cur = renderer.subtitleStyle
+        renderer.subtitleStyle = cur.copy(
+            posX = (cur.posX + dx).coerceIn(-1.0f, 1.0f),
+            posY = (cur.posY + dy).coerceIn(-1.2f, 1.2f),
+        )
+    }
+
+    private fun saveSubtitleConfig() {
+        val style = renderer.subtitleStyle
+        editingSubtitles = false
+        renderer.subtitleText = if (subtitlesEnabled) activeCueText else ""
+        io.execute {
+            store.saveDevice(store.loadDevice().withSubtitleStyle(style))
+            message = getString(R.string.player_subtitle_saved)
+            runOnUiThread { refreshStatus() }
+        }
+        closeMenu()
+        runOnUiThread { player?.play() }
+    }
+
+    private fun cancelSubtitleConfig() {
+        discardCalibration()
+        closeMenu()
+        if (resumeAfterSubCancel) {
+            runOnUiThread { player?.play() }
+        }
+    }
+
+    private val subtitlePage: MenuPage by lazy {
+        MenuPage(
+            title = { getString(R.string.player_subtitle_settings) },
+            hint = {
+                val s = renderer.subtitleStyle
+                getString(R.string.player_subtitle_hint, s.fontSize, s.posX, s.posY)
+            },
+            rows = listOf(
+                listOf(
+                    MenuItem.Button({ getString(R.string.player_subtitle_font_smaller) }) { adjustSubtitleFont(-4f) },
+                    MenuItem.Button({ getString(R.string.player_subtitle_font_larger) }) { adjustSubtitleFont(+4f) },
+                ),
+                listOf(
+                    MenuItem.Button({ "←" }) { moveSubtitle(-0.08f, 0f) },
+                    MenuItem.Button({ "↑" }) { moveSubtitle(0f, +0.08f) },
+                    MenuItem.Button({ "↓" }) { moveSubtitle(0f, -0.08f) },
+                    MenuItem.Button({ "→" }) { moveSubtitle(+0.08f, 0f) },
+                ),
+                listOf(
+                    MenuItem.Button({ getString(R.string.player_cancel) }) { cancelSubtitleConfig() },
+                    MenuItem.Button({ getString(R.string.player_subtitle_reset) }) { renderer.subtitleStyle = SubtitleStyle() },
+                    MenuItem.Button({ getString(R.string.player_save) }) { saveSubtitleConfig() },
+                ),
+            ),
+            onBack = { cancelSubtitleConfig() },
+        )
+    }
+
+    // ---- Cinema 2D 虛擬螢幕設定 ----
+
+    private fun openCinema() {
+        cinemaBeforeEdit = renderer.cinema
+        menu.open(cinemaPage)
+        menu.placeInFront(lastHead, CALIB_PANEL_PITCH)
+    }
+
+    private fun cinemaStep(
+        label: String, step: Float, fmt: String, min: Float, max: Float,
+        get: (CinemaCalib) -> Float, set: (CinemaCalib, Float) -> CinemaCalib,
+    ) = MenuItem.Stepper(
+        label,
+        value = { fmt.format(get(renderer.cinema)) },
+        dec = { renderer.cinema = set(renderer.cinema, (get(renderer.cinema) - step).coerceIn(min, max)) },
+        inc = { renderer.cinema = set(renderer.cinema, (get(renderer.cinema) + step).coerceIn(min, max)) },
+    )
+
+    private fun saveCinema(c: CinemaCalib) {
+        io.execute {
+            store.saveCinema(c)
+            message = getString(R.string.player_cinema_saved)
+            runOnUiThread { refreshStatus() }
+        }
+    }
+
+    /** GL 執行緒：把 Cinema 2D 虛擬螢幕轉到目前視線正前方（不旋轉世界／頭部基準）。 */
+    private fun recenterCinemaScreen() {
+        val g = M3.apply(lastHead, 0f, 0f, -1f)
+        val yaw = atan2(-g[0], -g[2])
+        val pitch = asin(g[1].coerceIn(-1f, 1f))
+        renderer.cinema = renderer.cinema.copy(
+            yawDeg = wrap180(deg(yaw)),
+            pitchDeg = deg(pitch).coerceIn(-80f, 80f),
+        )
+        replaceMenu = true
+    }
+
+    private val cinemaPage: MenuPage by lazy {
+        MenuPage(
+            title = { getString(R.string.player_cinema_settings) },
+            hint = { getString(R.string.player_cinema_hint) },
+            rows = listOf(
+                listOf(cinemaStep(getString(R.string.player_cinema_size), 0.2f, "%.1f m", 1.0f, 10.0f, { it.sizeM }) { c, v -> c.copy(sizeM = v) }),
+                listOf(cinemaStep(getString(R.string.player_cinema_distance), 0.2f, "%.1f m", 1.0f, 12.0f, { it.distanceM }) { c, v -> c.copy(distanceM = v) }),
+                listOf(
+                    cinemaStep(getString(R.string.player_cinema_offset_x), 0.1f, "%+.1f m", -3.0f, 3.0f, { it.offsetXM }) { c, v -> c.copy(offsetXM = v) },
+                    cinemaStep(getString(R.string.player_cinema_offset_y), 0.1f, "%+.1f m", -2.5f, 2.5f, { it.offsetYM }) { c, v -> c.copy(offsetYM = v) },
+                ),
+                listOf(
+                    MenuItem.Stepper(
+                        getString(R.string.player_yaw),
+                        value = { "%+.0f°".format(renderer.cinema.yawDeg) },
+                        dec = { renderer.cinema = renderer.cinema.copy(yawDeg = wrap180(renderer.cinema.yawDeg - 1f)) },
+                        inc = { renderer.cinema = renderer.cinema.copy(yawDeg = wrap180(renderer.cinema.yawDeg + 1f)) },
+                    ),
+                    cinemaStep(getString(R.string.player_pitch), 1f, "%+.0f°", -80f, 80f, { it.pitchDeg }) { c, v -> c.copy(pitchDeg = v) },
+                ),
+                listOf(
+                    MenuItem.Button({ getString(R.string.player_recenter_head) }) { recenterToReticle(forceReplaceMenu = true) },
+                    MenuItem.Button({ getString(R.string.player_recenter_screen) }) { recenterCinemaScreen() },
+                ),
+                listOf(
+                    MenuItem.Button({ getString(R.string.player_cancel) }) { discardCalibration(); backToMain() },
+                    MenuItem.Button({ getString(R.string.player_reset_all) }) { renderer.cinema = CinemaCalib(enabled = cinemaMode) },
+                    MenuItem.Button({ getString(R.string.player_save) }) {
+                        saveCinema(renderer.cinema)
+                        backToMain()
+                    },
+                ),
+            ),
+            onBack = { discardCalibration(); backToMain() },
+        )
     }
 
     // ---- 這支影片的校正（場景校正）----

@@ -1,6 +1,42 @@
+# Gradle & Kotlin caches / build outputs
 .gradle/
+.kotlin/
 build/
+app/build/
+
+# Android & IDE local configuration
 local.properties
 .idea/
 *.iml
-.kotlin/
+.DS_Store
+Thumbs.db
+
+# Secrets, environment files & signing keys
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+secrets.*
+credentials.*
+
+# Compiled artifacts & release staging (APKs are distributed via GitHub Releases only)
+*.apk
+*.aab
+*.ap_
+*.dex
+dist/
+release-artifacts/
+
+# Logs, temporary files & local dev/test media
+*.log
+*.tmp
+*.patch
+context-export.md
+*.mkv
+*.mp4
+*.mov
+*.srt

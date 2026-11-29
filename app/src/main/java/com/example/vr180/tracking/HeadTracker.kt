@@ -8,7 +8,6 @@ import android.hardware.SensorManager
 import android.view.Surface
 import com.example.vr180.render.M3
 import kotlin.math.acos
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -17,9 +16,10 @@ import kotlin.math.sqrt
  * 頭部追蹤。
  *
  * - 使用 GAME_ROTATION_VECTOR：系統感測器融合已自動估算陀螺儀零偏，pitch/roll 由重力鎖定；
- *   刻意不用磁力計（手機內部干擾大、會跳）。代價是水平方向（yaw）會緩慢漂移。
- * - 漂移補償：用靜置檢測量到的漂移速率做線性抵銷。
- * - 重新置中：把目前面向設為正前方，同時重設漂移計時。fullRecenter 時連仰俯與傾斜一起重設（見 recenteredHead）。
+ *   刻意不用磁力計（手機內部干擾大、會跳）。代價是水平方向（yaw）偶爾會有殘餘緩慢漂移。
+ * - 漂移補償：結合靜置量測的手動速率與 [YawDriftStabilizer] 靜止自動抑制，避免置中後畫面緩慢左右滑動。
+ * - 重新置中：不論看向哪個方向（上下左右、側邊、身後），皆以準星（reticle）目前指向設為正前方；
+ *   置中當下取未預測的原始方向並清零角速度與殘餘偏置，避免按下瞬間晃動造成漂移。
  * - 延遲預測：依角速度把方向往前推算 predictionMs，減少轉頭時畫面拖曳感。
  *
  * 輸出座標系（GL 世界）：x = 東、y = 上、z = 南；眼睛看向 -z。
@@ -39,26 +39,40 @@ class HeadTracker(context: Context, private val displayRotation: Int) : SensorEv
     private val omega = FloatArray(3)             // 裝置座標系角速度 rad/s（平滑後）
     private var lastTs = 0L
     private var hasSample = false
+    private val stabilizer = YawDriftStabilizer()
 
-    private var yaw0 = 0f
-    private var ref = M3.identity()               // 置中當下的完整方向（全方向置中用）
+    private var ref = M3.identity()               // 置中當下的參考方向（對齊 reticle 的 yaw + pitch，全方向則含 roll）
     private var tRef = 0L
     @Volatile private var recenterPending = true
 
     fun start() {
+        synchronized(lock) {
+            omega.fill(0f)
+            stabilizer.reset()
+        }
         sensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
     }
 
     fun stop() = sm.unregisterListener(this)
 
-    fun recenter() { recenterPending = true }
+    fun recenter() {
+        synchronized(lock) {
+            omega.fill(0f)
+            recenterPending = true
+        }
+    }
 
     override fun onSensorChanged(e: SensorEvent) {
         val w0 = if (e.values.size >= 4) e.values[3] else {
             val s = 1f - e.values[0] * e.values[0] - e.values[1] * e.values[1] - e.values[2] * e.values[2]
             if (s > 0f) sqrt(s) else 0f
         }
-        val cur = floatArrayOf(e.values[0], e.values[1], e.values[2], w0)
+        val norm = sqrt(
+            e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2] + w0 * w0
+        ).coerceAtLeast(1e-6f)
+        val cur = floatArrayOf(e.values[0] / norm, e.values[1] / norm, e.values[2] / norm, w0 / norm)
+        val gRaw = toGlWorld(cur)
+        val manualDriftRadPerSec = Math.toRadians(yawDriftDegPerSec.toDouble()).toFloat()
         synchronized(lock) {
             if (hasSample) {
                 val dt = (e.timestamp - lastTs) * 1e-9f
@@ -72,7 +86,10 @@ class HeadTracker(context: Context, private val displayRotation: Int) : SensorEv
                         val wNew = if (sn > 1e-6f) d[i] / sn * angle / dt else 0f
                         omega[i] = omega[i] * 0.6f + wNew * 0.4f
                     }
+                    stabilizer.update(gRaw, dt, manualDriftRadPerSec)
                 }
+            } else {
+                stabilizer.reset(gRaw)
             }
             System.arraycopy(cur, 0, q, 0, 4)
             lastTs = e.timestamp
@@ -88,12 +105,38 @@ class HeadTracker(context: Context, private val displayRotation: Int) : SensorEv
      */
     fun headMatrix(nowNanos: Long): FloatArray {
         val qp: FloatArray
+        val qRaw: FloatArray
+        val autoDrift: Float
+        val shouldRecenter: Boolean
         synchronized(lock) {
             if (!hasSample) return M3.identity()
-            val ahead = ((nowNanos - lastTs) * 1e-9f).coerceIn(0f, 0.05f) + predictionMs / 1000f
-            qp = qMul(q, expMap(omega, ahead))
+            qRaw = q.copyOf()
+            shouldRecenter = recenterPending
+            if (shouldRecenter) {
+                // 置中當下清除預測角速度與舊的漂移累計，避免點擊晃動或舊偏置導致畫面滑動
+                omega.fill(0f)
+                stabilizer.reset(toGlWorld(qRaw))
+                recenterPending = false
+                qp = qRaw
+                autoDrift = 0f
+            } else {
+                val ahead = ((nowNanos - lastTs) * 1e-9f).coerceIn(0f, 0.05f) + predictionMs / 1000f
+                qp = qMul(qRaw, expMap(omega, ahead))
+                autoDrift = stabilizer.correctionRad
+            }
         }
-        val r = quatToMatrix(qp)
+        val g = toGlWorld(qp)
+        if (shouldRecenter) {
+            val gRaw = toGlWorld(qRaw)
+            ref = if (fullRecenter) gRaw else reticleReference(gRaw)
+            tRef = nowNanos
+        }
+        val manualDrift = Math.toRadians(yawDriftDegPerSec.toDouble()).toFloat() * (nowNanos - tRef) * 1e-9f
+        return recenteredHead(g, ref, 0f, manualDrift + autoDrift, fullRecenter)
+    }
+
+    private fun toGlWorld(quat: FloatArray): FloatArray {
+        val r = quatToMatrix(quat)
         val remapped = FloatArray(9)
         when (displayRotation) {
             Surface.ROTATION_90 -> SensorManager.remapCoordinateSystem(
@@ -103,21 +146,11 @@ class HeadTracker(context: Context, private val displayRotation: Int) : SensorEv
             else -> System.arraycopy(r, 0, remapped, 0, 9)
         }
         // Android 世界（東、北、上）→ GL 世界（東、上、南）
-        val m = remapped
-        val g = floatArrayOf(
-            m[0], m[1], m[2],
-            m[6], m[7], m[8],
-            -m[3], -m[4], -m[5],
+        return floatArrayOf(
+            remapped[0], remapped[1], remapped[2],
+            remapped[6], remapped[7], remapped[8],
+            -remapped[3], -remapped[4], -remapped[5],
         )
-        if (recenterPending) {
-            // 正前方 = G * (0,0,-1)
-            yaw0 = atan2(-g[2], g[8])
-            ref = g
-            tRef = nowNanos
-            recenterPending = false
-        }
-        val drift = Math.toRadians(yawDriftDegPerSec.toDouble()).toFloat() * (nowNanos - tRef) * 1e-9f
-        return recenteredHead(g, ref, yaw0, drift, fullRecenter)
     }
 
     private fun qMul(a: FloatArray, b: FloatArray) = floatArrayOf(
@@ -143,5 +176,4 @@ class HeadTracker(context: Context, private val displayRotation: Int) : SensorEv
             2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
         )
     }
-
 }

@@ -18,9 +18,41 @@ class ProfilesJsonTest {
     }
 
     @Test fun deviceDefaults() {
-        assertEquals(DeviceCalib(), DeviceCalib.fromJson(JSONObject()))
-        val d = DeviceCalib(pxPerMm = 17.3f, yawDriftDegPerSec = 0.01f, predictionMs = 30f)
+        val def = DeviceCalib()
+        assertEquals(true, def.dwellEnabled)
+        assertEquals(1200L, def.dwellMs)
+        assertEquals(false, def.video360Enabled)
+        assertEquals(true, def.subtitlesEnabled)
+        assertEquals(SubtitleStyle(), def.subtitleStyle)
+        assertEquals(def, DeviceCalib.fromJson(JSONObject()))
+        // 舊版未含 dwellDefaultV2 的設定檔升級後預設開啟 dwell
+        val legacyOff = JSONObject().put("dwellEnabled", false)
+        assertEquals(true, DeviceCalib.fromJson(legacyOff).dwellEnabled)
+        // 使用者於新版明確關閉 dwell 後，來回序列化必須保留關閉狀態
+        val d = DeviceCalib(
+            pxPerMm = 17.3f, yawDriftDegPerSec = 0.01f, predictionMs = 30f,
+            dwellEnabled = false, dwellMs = 800L, video360Enabled = true, subtitlesEnabled = false,
+            subtitleFontSize = 64f, subtitlePosX = 0.25f, subtitlePosY = -0.2f,
+        )
         assertEquals(d, DeviceCalib.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    @Test fun cinemaRoundTripsAndDefaults() {
+        val def = CinemaCalib()
+        assertEquals(0f, def.yawDeg)
+        assertEquals(0f, def.pitchDeg)
+        assertEquals(def, CinemaCalib.fromJson(JSONObject()))
+        val c = CinemaCalib(sizeM = 4.5f, distanceM = 5.0f, offsetXM = -0.4f, offsetYM = 0.3f, enabled = true)
+        assertEquals(c, CinemaCalib.fromJson(JSONObject(c.toJson().toString())))
+        val oriented = CinemaCalib(
+            sizeM = 4.0f, distanceM = 3.5f, offsetXM = 0.2f, offsetYM = -0.1f,
+            yawDeg = 45f, pitchDeg = -15f, enabled = true,
+        )
+        assertEquals(oriented, CinemaCalib.fromJson(JSONObject(oriented.toJson().toString())))
+        // 舊版 JSON 缺少 yawDeg/pitchDeg 時必須回退為 0
+        val legacyJson = JSONObject()
+            .put("sizeM", 4.5).put("distanceM", 5.0).put("offsetXM", -0.4).put("offsetYM", 0.3).put("enabled", true)
+        assertEquals(c, CinemaCalib.fromJson(legacyJson))
     }
 
     @Test fun connectionRoundTrips() {

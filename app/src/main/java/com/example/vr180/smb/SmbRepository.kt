@@ -2,6 +2,7 @@ package com.example.vr180.smb
 
 import android.net.Uri
 import com.example.vr180.model.SmbConnection
+import com.example.vr180.source.SecurityGuards
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMB2CreateDisposition
@@ -95,12 +96,15 @@ object SmbRepository {
         )
     }
 
-    /** 讀小檔（例如 sidecar 校正檔）。檔案不存在時回傳 null。 */
-    fun readText(uri: Uri): String? {
+    /** 讀小檔（例如 sidecar 校正檔或字幕）。檔案不存在或超過大小上限時回傳 null。 */
+    fun readText(uri: Uri, maxBytes: Int = SecurityGuards.MAX_SUBTITLE_BYTES): String? {
         val (host, shareName, path) = parse(uri)
         val s = share(host, shareName)
         if (!s.fileExists(toSmbPath(path))) return null
-        openRead(uri).use { f -> return f.getInputStream().use { it.readBytes() }.toString(Charsets.UTF_8) }
+        openRead(uri).use { f ->
+            val bytes = f.getInputStream().use { SecurityGuards.readBoundedBytes(it, maxBytes) } ?: return null
+            return bytes.toString(Charsets.UTF_8)
+        }
     }
 
     /** 寫小檔；NAS 共用資料夾唯讀時會丟出例外。 */
@@ -117,13 +121,16 @@ object SmbRepository {
             .path("/" + shareName + "/" + path.trim('/')).build()
 
     private fun parse(uri: Uri): Triple<String, String, String> {
-        val host = uri.host ?: error("Invalid SMB URI: $uri")
+        val host = uri.host ?: error("Invalid SMB URI")
         val segs = uri.pathSegments
-        require(segs.size >= 2) { "Invalid SMB URI: $uri" }
-        return Triple(host, segs[0], segs.drop(1).joinToString("/"))
+        require(segs.size >= 2) { "Invalid SMB URI" }
+        val shareName = SecurityGuards.validateLocalFileName(segs[0])
+        val relPath = segs.drop(1).joinToString("/")
+        SecurityGuards.sanitizeSmbRelativePath(relPath)
+        return Triple(host, shareName, relPath)
     }
 
-    private fun toSmbPath(p: String) = p.trim('/').replace('/', '\\')
+    private fun toSmbPath(p: String) = SecurityGuards.sanitizeSmbRelativePath(p)
 
     @Synchronized fun closeAll() {
         runCatching { shares.values.forEach { it.close() } }

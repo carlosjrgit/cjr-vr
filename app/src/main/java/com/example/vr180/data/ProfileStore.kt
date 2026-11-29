@@ -3,6 +3,7 @@ package com.example.vr180.data
 import android.content.Context
 import com.example.vr180.input.ControllerChoice
 import com.example.vr180.player.worthResuming
+import com.example.vr180.model.CinemaCalib
 import com.example.vr180.model.DeviceCalib
 import com.example.vr180.model.LensProfile
 import com.example.vr180.model.SceneCalib
@@ -26,6 +27,11 @@ class ProfileStore(context: Context) {
         read("device.json")?.let(DeviceCalib::fromJson) ?: DeviceCalib()
 
     @Synchronized fun saveDevice(d: DeviceCalib) = write("device.json", d.toJson())
+
+    @Synchronized fun loadCinema(): CinemaCalib =
+        read("cinema.json")?.let(CinemaCalib::fromJson) ?: CinemaCalib()
+
+    @Synchronized fun saveCinema(c: CinemaCalib) = write("cinema.json", c.toJson())
 
     @Synchronized fun loadControllerChoice(): ControllerChoice =
         ControllerChoice.parse(read("controller.json")?.optString("choice"))
@@ -174,10 +180,18 @@ class ProfileStore(context: Context) {
     private fun write(name: String, o: JSONObject) = writeFile(File(dir, name), o)
 
     private fun writeFile(f: File, o: JSONObject) {
-        // 先寫暫存檔再改名，避免寫到一半斷電把設定弄壞
+        // 先寫暫存檔再改名，避免寫到一半斷電把設定弄壞；失敗時清除暫存檔以免殘留敏感內容
         val tmp = File(f.parentFile, f.name + ".tmp")
-        tmp.writeText(o.toString(2))
-        tmp.renameTo(f)
+        try {
+            tmp.writeText(o.toString(2))
+            if (!tmp.renameTo(f)) {
+                tmp.copyTo(f, overwrite = true)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            runCatching { tmp.delete() }
+            throw e
+        }
     }
 
     private fun hash(s: String): String =

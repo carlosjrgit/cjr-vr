@@ -212,6 +212,23 @@ and one full-screen quad. Each frame draws once per eye with no intermediate fra
    | 1 | GRID (Grid wall) | Coarse and fine grids on the z = −1 plane straight ahead, a green vertical line straight ahead, a red horizon line | World-fixed |
    | 2 | NONIUS (IPD alignment) | The left eye draws only the top and left halves of the cross, the right eye only the bottom and right halves, plus a yellow reference circle shared by both eyes | World-fixed |
    | 3 | CENTER (Centering) | Concentric circles and a cross drawn in `te`, and a yellow frame at `tan(halfFov)·0.97` | Fixed to the screen |
+   | 4 | CINEMA (Cinema 2D) | Ray-plane intersection against a world-fixed flat 2D screen with independent size, distance, offset, and orientation (`yawDeg`, `pitchDeg`) | World-fixed |
+   | 5 | VIDEO_360 (360° mono) | `c = contentFromEye·eye`, `lon = atan(c.x, −c.z)`, `lat = asin(c.y)`; full ±180° equirectangular sampling (`uv = (lon/2π + 0.5, lat/π + 0.5)`) shared by both eyes | World-fixed |
+
+### Projection modes
+
+- **VR180 (`Mode.VIDEO`, `id = 0`)**: equirectangular side-by-side (SBS), ±90° longitude, stereoscopic — use for VR180 cameras and 180° 3D recordings.
+- **360° mono (`Mode.VIDEO_360`, `id = 5`)**: full equirectangular, ±180° longitude, monoscopic (entire frame sampled by both eyes) — use for consumer 360° cameras and monoscopic 360° videos. Note: **360° SBS (stereoscopic 360°)** is not supported in this version.
+- **Cinema 2D (`Mode.CINEMA`, `id = 4`)**: flat quad positioned and oriented in 3D space, 2D video — use for conventional flat movies.
+- The **Mode** button on the main control bar and in Settings cycles through all three modes (`VR180 → 360° → Cinema 2D → VR180`) via `cycleVideoMode()`.
+
+### Subtitles (SRT)
+
+- Automatically loaded asynchronously from the same directory as the video (`<base>.srt`) via `SidecarRef.resolveSibling(".srt")` on both SAF local folders and SMB shares. Missing files are ignored silently.
+- Parsed with a zero-dependency in-house parser (`subtitle/SrtParser.kt`), supporting CRLF/LF/CR, UTF-8 BOM, `,`/`.` millisecond separators, multi-line cues, and tag stripping (`<i>`, `<b>`, `<u>`, `{\anN}`).
+- Encoding auto-detection tries UTF-8 first and falls back to ISO-8859-1 if replacement characters (`U+FFFD`) appear. Because `SmbRepository` currently exposes UTF-8 `readText` without raw byte access, ISO-8859-1 fallback applies to SAF local folders while SMB reads UTF-8.
+- Rendered as a premultiplied ARGB bitmap (`1024×256`) uploaded to texture unit 2 (`uSubsTex`): head-fixed in the lower lens-corrected FOV for VR180 and 360° (`uSubsSpace = 0`), and world-fixed below the virtual screen in Cinema 2D (`uSubsSpace = 1`).
+- Controlled via the **Subtitles** (`SUBS`) icon button on the main control bar (enabled only when an SRT is loaded); the on/off preference persists in `DeviceCalib.subtitlesEnabled`.
 
 6. When the menu is open: where the gaze ray meets the panel plane, the menu texture is sampled and blended with premultiplied alpha; a white reticle (black outline) is drawn at the lens center.
 

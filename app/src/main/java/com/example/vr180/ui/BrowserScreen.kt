@@ -3,21 +3,22 @@ package com.example.vr180.ui
 import android.content.Intent
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ListItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,18 +32,29 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.vr180.PlayerActivity
 import com.example.vr180.R
 import com.example.vr180.data.ProfileStore
-import com.example.vr180.player.Playlist
 import com.example.vr180.data.ProfileStore.BrowseOptions
 import com.example.vr180.data.ProfileStore.BrowseSort
+import com.example.vr180.player.Playlist
 import com.example.vr180.source.FileSource
 import com.example.vr180.source.FsEntry
 import com.example.vr180.source.ORIGINAL_LABEL
 import com.example.vr180.source.parseVariant
 import com.example.vr180.source.variantRank
+import com.example.vr180.ui.theme.CjrBadge
+import com.example.vr180.ui.theme.CjrChip
+import com.example.vr180.ui.theme.CjrColors
+import com.example.vr180.ui.theme.CjrDivider
+import com.example.vr180.ui.theme.CjrFonts
+import com.example.vr180.ui.theme.CjrPrimaryButton
+import com.example.vr180.ui.theme.CjrSecondaryButton
+import com.example.vr180.ui.theme.CjrSpacing
+import com.example.vr180.ui.theme.CjrStatusBanner
+import com.example.vr180.ui.theme.PhosphorIcons
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -161,6 +173,7 @@ private fun formatSize(bytes: Long): String? = when {
 }
 
 /** NAS 與本機資料夾共用的瀏覽畫面。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BrowserScreen(source: FileSource, store: ProfileStore) {
     val context = LocalContext.current
@@ -199,111 +212,285 @@ fun BrowserScreen(source: FileSource, store: ProfileStore) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        Text(
-            (listOf(source.label) + stack.drop(1).map { it.first }).joinToString(" / "),
-            Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp), style = MaterialTheme.typography.bodySmall,
-        )
-        Row(
-            Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // 路徑與過濾工具列（使用 Surface + FlowRow，任意螢幕寬度下都不重疊）
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(CjrColors.Surface)
+                .padding(horizontal = CjrSpacing.Lg, vertical = CjrSpacing.Md),
+            verticalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
         ) {
-            Text(stringResource(R.string.ui_browser_sort), style = MaterialTheme.typography.bodyMedium)
-            listOf(
-                BrowseSort.NAME to R.string.ui_sort_name,
-                BrowseSort.DATE to R.string.ui_sort_date,
-                BrowseSort.SIZE to R.string.ui_sort_size,
-            ).forEach { (s, labelRes) ->
-                val label = stringResource(labelRes)
-                val selected = opt.sort == s
-                // 再點一次已選的排序就切換升降；換排序時用那種排序的預設方向
-                FilterChip(
-                    selected = selected,
-                    onClick = {
-                        update(if (selected) opt.copy(descending = !opt.descending)
-                            else opt.copy(sort = s, descending = s.defaultDescending))
-                    },
-                    label = { Text(if (selected) "$label ${if (opt.descending) "↓" else "↑"}" else label) },
+            Text(
+                text = (listOf(source.label) + stack.drop(1).map { it.first }).joinToString(" / "),
+                style = CjrFonts.MonoSmall,
+                color = CjrColors.TextSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
+                verticalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.ui_browser_sort),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CjrColors.TextSecondary,
+                )
+                listOf(
+                    BrowseSort.NAME to R.string.ui_sort_name,
+                    BrowseSort.DATE to R.string.ui_sort_date,
+                    BrowseSort.SIZE to R.string.ui_sort_size,
+                ).forEach { (s, labelRes) ->
+                    val label = stringResource(labelRes)
+                    val selected = opt.sort == s
+                    // 再點一次已選的排序就切換升降；換排序時用那種排序的預設方向
+                    CjrChip(
+                        label = label,
+                        selected = selected,
+                        trailingIcon = if (selected) {
+                            if (opt.descending) PhosphorIcons.ArrowDown else PhosphorIcons.ArrowUp
+                        } else null,
+                        onClick = {
+                            update(
+                                if (selected) opt.copy(descending = !opt.descending)
+                                else opt.copy(sort = s, descending = s.defaultDescending),
+                            )
+                        },
+                    )
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
+                verticalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
+            ) {
+                CjrChip(
+                    label = stringResource(R.string.ui_browser_include_subfolders),
+                    selected = flat,
+                    onClick = { update(opt.withFlat(folder, !flat)) },
+                )
+                CjrChip(
+                    label = stringResource(R.string.ui_browser_hide_small),
+                    selected = opt.hideSmall,
+                    onClick = { update(opt.copy(hideSmall = !opt.hideSmall)) },
                 )
             }
         }
-        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = flat,
-                onClick = { update(opt.withFlat(folder, !flat)) },
-                label = { Text(stringResource(R.string.ui_browser_include_subfolders)) },
-            )
-            FilterChip(
-                selected = opt.hideSmall,
-                onClick = { update(opt.copy(hideSmall = !opt.hideSmall)) },
-                label = { Text(stringResource(R.string.ui_browser_hide_small)) },
-            )
-        }
+        CjrDivider()
+
         when {
-            loading -> Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                CircularProgressIndicator()
-                if (flat && scanned > 0) Text(stringResource(R.string.ui_browser_scanned, scanned))
-            }
-            error != null -> Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(stringResource(R.string.ui_browser_load_failed, error.orEmpty()), color = MaterialTheme.colorScheme.error)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { reload++ }) { Text(stringResource(R.string.ui_retry)) }
-                    if (stack.size > 1) OutlinedButton(onClick = { stack = stack.dropLast(1) }) { Text(stringResource(R.string.ui_browser_up)) }
+            loading -> Column(
+                modifier = Modifier.fillMaxWidth().padding(CjrSpacing.Xxl),
+                verticalArrangement = Arrangement.spacedBy(CjrSpacing.Md),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CircularProgressIndicator(
+                    color = CjrColors.Accent,
+                    trackColor = CjrColors.SurfaceElevated,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(28.dp),
+                )
+                if (flat && scanned > 0) {
+                    Text(
+                        text = stringResource(R.string.ui_browser_scanned, scanned),
+                        style = CjrFonts.MonoSmall,
+                        color = CjrColors.TextSecondary,
+                    )
                 }
             }
+
+            error != null -> Column(
+                modifier = Modifier.padding(CjrSpacing.Lg),
+                verticalArrangement = Arrangement.spacedBy(CjrSpacing.Md),
+            ) {
+                CjrStatusBanner(
+                    message = stringResource(R.string.ui_browser_load_failed, error.orEmpty()),
+                    isError = true,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
+                    verticalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
+                ) {
+                    CjrPrimaryButton(
+                        text = stringResource(R.string.ui_retry),
+                        icon = PhosphorIcons.ArrowsClockwise,
+                        onClick = { reload++ },
+                    )
+                    if (stack.size > 1) {
+                        CjrSecondaryButton(
+                            text = stringResource(R.string.ui_browser_up),
+                            icon = PhosphorIcons.ArrowBendLeftUp,
+                            onClick = { stack = stack.dropLast(1) },
+                        )
+                    }
+                }
+            }
+
             else -> LazyColumn(Modifier.fillMaxSize()) {
                 if (stack.size > 1) item {
-                    ListItem(headlineContent = { Text(stringResource(R.string.ui_browser_up_row)) },
-                        modifier = Modifier.fillMaxWidth().clickable { stack = stack.dropLast(1) })
-                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { stack = stack.dropLast(1) }
+                            .padding(horizontal = CjrSpacing.Lg, vertical = CjrSpacing.Md),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Md),
+                    ) {
+                        Icon(
+                            imageVector = PhosphorIcons.ArrowBendLeftUp,
+                            contentDescription = null,
+                            tint = CjrColors.Accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.ui_browser_up),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = CjrColors.TextPrimary,
+                        )
+                    }
+                    CjrDivider()
                 }
                 if (listing.skippedDirs > 0) item {
-                    Text(stringResource(R.string.ui_browser_skipped, listing.skippedDirs), Modifier.padding(16.dp),
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    CjrStatusBanner(
+                        message = stringResource(R.string.ui_browser_skipped, listing.skippedDirs),
+                        isError = true,
+                        modifier = Modifier.padding(CjrSpacing.Lg),
+                    )
                 }
                 if (listing.rows.none { it is ListRow.Video }) item {
                     Text(
-                        stringResource(if (opt.hideSmall) R.string.ui_browser_empty_hidden else R.string.ui_browser_empty),
-                        Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium,
+                        text = stringResource(if (opt.hideSmall) R.string.ui_browser_empty_hidden else R.string.ui_browser_empty),
+                        modifier = Modifier.padding(CjrSpacing.Lg),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = CjrColors.TextSecondary,
                     )
                 }
                 items(listing.rows) { row ->
                     when (row) {
-                        is ListRow.Dir -> ListItem(
-                            headlineContent = { Text("📁 ${row.entry.name}") },
-                            modifier = Modifier.clickable { stack = stack + (row.entry.name to row.entry.id) },
-                        )
-                        is ListRow.Video -> ListItem(
-                            headlineContent = { Text(row.base) },
-                            supportingContent = {
-                                // ORIGINAL_LABEL 是內部排序用的鍵，顯示時換成依語言的字串
-                                val original = stringResource(R.string.ui_variant_original)
-                                val info = listOfNotNull(
-                                    row.variants.joinToString(" · ") { if (it.first == ORIGINAL_LABEL) original else it.first },
-                                    formatDate(row.modifiedMs),
-                                    formatSize(row.size),
-                                ).joinToString("　")
-                                Text(if (row.dirPath.isEmpty()) info else "$info\n📁 ${row.dirPath}")
-                            },
-                            modifier = Modifier.clickable {
-                                // 連點兩下只開一個播放器
-                                val now = SystemClock.uptimeMillis()
-                                if (now - lastOpen < 1500) return@clickable
-                                lastOpen = now
-                                // 整份清單照畫面上的順序交給播放器，搖桿上下可以切到上一支／下一支
-                                val videos = listing.rows.filterIsInstance<ListRow.Video>()
-                                Playlist.items = videos.map { it.toPlaylistItem(source) }
-                                val item = row.toPlaylistItem(source)
-                                context.startActivity(Intent(context, PlayerActivity::class.java).apply {
-                                    putStringArrayListExtra(PlayerActivity.EXTRA_URIS, ArrayList(item.uris))
-                                    putStringArrayListExtra(PlayerActivity.EXTRA_LABELS, ArrayList(item.labels))
-                                    putExtra(PlayerActivity.EXTRA_SIDECAR, item.sidecar)
-                                    putExtra(PlayerActivity.EXTRA_TITLE, item.title)
-                                    putExtra(PlayerActivity.EXTRA_PLAYLIST_INDEX, videos.indexOf(row))
-                                })
-                            },
-                        )
+                        is ListRow.Dir -> Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { stack = stack + (row.entry.name to row.entry.id) }
+                                .padding(horizontal = CjrSpacing.Lg, vertical = CjrSpacing.Md),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Md),
+                        ) {
+                            Icon(
+                                imageVector = PhosphorIcons.FolderRegular,
+                                contentDescription = null,
+                                tint = CjrColors.Accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = row.entry.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CjrColors.TextPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                imageVector = PhosphorIcons.CaretRight,
+                                contentDescription = null,
+                                tint = CjrColors.TextSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+
+                        is ListRow.Video -> {
+                            val original = stringResource(R.string.ui_variant_original)
+                            val meta = listOfNotNull(
+                                formatDate(row.modifiedMs),
+                                formatSize(row.size),
+                            ).joinToString(" · ")
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        // 連點兩下只開一個播放器
+                                        val now = SystemClock.uptimeMillis()
+                                        if (now - lastOpen < 1500) return@clickable
+                                        lastOpen = now
+                                        // 整份清單照畫面上的順序交給播放器，搖桿上下可以切到上一支／下一支
+                                        val videos = listing.rows.filterIsInstance<ListRow.Video>()
+                                        Playlist.items = videos.map { it.toPlaylistItem(source) }
+                                        val item = row.toPlaylistItem(source)
+                                        context.startActivity(Intent(context, PlayerActivity::class.java).apply {
+                                            putStringArrayListExtra(PlayerActivity.EXTRA_URIS, ArrayList(item.uris))
+                                            putStringArrayListExtra(PlayerActivity.EXTRA_LABELS, ArrayList(item.labels))
+                                            putExtra(PlayerActivity.EXTRA_SIDECAR, item.sidecar)
+                                            putExtra(PlayerActivity.EXTRA_TITLE, item.title)
+                                            putExtra(PlayerActivity.EXTRA_PLAYLIST_INDEX, videos.indexOf(row))
+                                        })
+                                    }
+                                    .padding(horizontal = CjrSpacing.Lg, vertical = CjrSpacing.Md),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Md),
+                            ) {
+                                Icon(
+                                    imageVector = PhosphorIcons.FilmStripRegular,
+                                    contentDescription = null,
+                                    tint = CjrColors.TextSecondary,
+                                    modifier = Modifier.padding(top = 2.dp).size(20.dp),
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(CjrSpacing.Xs),
+                                ) {
+                                    Text(
+                                        text = row.base,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = CjrColors.TextPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Xs),
+                                        verticalArrangement = Arrangement.spacedBy(CjrSpacing.Xs),
+                                        itemVerticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        row.variants.forEach { (label, _) ->
+                                            val display = if (label == ORIGINAL_LABEL) original else label
+                                            CjrBadge(text = display, accent = label != ORIGINAL_LABEL)
+                                        }
+                                        if (meta.isNotEmpty()) {
+                                            Text(
+                                                text = meta,
+                                                style = CjrFonts.MonoSmall,
+                                                color = CjrColors.TextSecondary,
+                                                modifier = Modifier.padding(start = CjrSpacing.Xs),
+                                            )
+                                        }
+                                    }
+                                    if (row.dirPath.isNotEmpty()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Xs),
+                                        ) {
+                                            Icon(
+                                                imageVector = PhosphorIcons.FolderRegular,
+                                                contentDescription = null,
+                                                tint = CjrColors.TextDisabled,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                text = row.dirPath,
+                                                style = CjrFonts.MonoCaption,
+                                                color = CjrColors.TextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    HorizontalDivider()
+                    CjrDivider()
                 }
             }
         }

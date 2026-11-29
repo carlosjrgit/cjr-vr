@@ -27,7 +27,18 @@ uniform vec2 uK;                // k1, k2
 uniform float uMaxTan;
 uniform float uVideoOffset;     // 0.0 = 左半張, 0.5 = 右半張
 uniform int uEye;               // 0 左眼, 1 右眼
-uniform int uMode;              // 0 影片, 1 方格牆, 2 眼距對準圖, 3 對中心圖
+uniform int uMode;              // 0 影片, 1 方格牆, 2 眼距對準圖, 3 對中心圖, 4 Cinema 2D, 5 360° 單眼
+uniform vec3 uEyeOffset;        // 雙眼在頭部空間的位移（公尺）
+uniform vec3 uCinemaCenter;     // Cinema 2D 螢幕中心（世界空間，公尺）
+uniform vec2 uCinemaHalf;       // Cinema 2D 螢幕半寬高（公尺）
+uniform vec3 uCinemaNormal;     // Cinema 2D 螢幕法線（世界空間，+Z 本地／朝向使用者）
+uniform vec3 uCinemaRight;      // Cinema 2D 螢幕右軸（世界空間，+X 本地）
+uniform vec3 uCinemaUp;         // Cinema 2D 螢幕上軸（世界空間，+Y 本地）
+uniform sampler2D uSubsTex;
+uniform bool uSubsOn;
+uniform vec3 uSubsOrigin;
+uniform vec2 uSubsSize;
+uniform int uSubsSpace;         // 0 = screen-space (VR180/360), 1 = world-space (Cinema 2D)
 uniform bool uHasVideo;
 uniform bool uGuide;            // 水平參考線
 uniform bool uUiOn;
@@ -60,6 +71,9 @@ void main() {
 
     vec3 eyeDir = normalize(vec3(te, -1.0));
     vec3 w = uWorldFromEye * eyeDir;
+    // HIPÓTESE: cabeça na origem do mundo (3DoF, sem translação).
+    // Se no futuro houver 6DoF, adicionar uHeadPos e somar aqui.
+    vec3 rayOrigin = uWorldFromEye * uEyeOffset;
     vec3 col = vec3(0.0);
 
     // uMode、uGuide、uUiOn 都是 uniform：以它們為條件的分支屬於 uniform control flow，
@@ -103,6 +117,44 @@ void main() {
         col = mix(col, vec3(0.55), cRings);
         col = mix(col, vec3(0.2, 0.9, 0.3), cCross);
         col = mix(col, vec3(1.0, 0.8, 0.2), cEdge);
+    } else if (uMode == 4) {
+        // Cinema 2D：固定在世界空間 3D 平面上的虛擬螢幕，依雙眼 IPD 位置做視線與平面求交。
+        // 軸向約定：uCinemaNormal = 本地 +Z（朝向使用者），uCinemaRight = 本地 +X（右），uCinemaUp = 本地 +Y（上）；
+        // lpX/lpY ∈ [-1, 1] 直接映射到 UV [0, 1]（不鏡像、不翻轉，Y 軸由 uTexMatrix 處理）。
+        float denom = dot(uCinemaNormal, w);
+        if (abs(denom) > 1e-4) {
+            float tHit = dot(uCinemaNormal, uCinemaCenter - rayOrigin) / denom;
+            if (tHit > 0.0) {
+                vec3 hit = rayOrigin + tHit * w;
+                vec3 d = hit - uCinemaCenter;
+                float lpX = dot(d, uCinemaRight) / uCinemaHalf.x;
+                float lpY = dot(d, uCinemaUp) / uCinemaHalf.y;
+                if (abs(lpX) <= 1.0 && abs(lpY) <= 1.0) {
+                    if (uHasVideo) {
+                        vec2 uv = vec2(lpX, lpY) * 0.5 + 0.5;
+                        col = texture(uVideo, (uTexMatrix * vec4(uv, 0.0, 1.0)).xy).rgb * uVideoGain;
+                    } else {
+                        col = vec3(0.08);
+                    }
+                }
+            }
+        }
+    } else if (uMode == 5) {
+        // 360° mono: equiretangular completa, frame inteiro em cada olho.
+        // Sem estereoscopia (uVideoOffset e uEyeOffset são ignorados).
+        vec3 c = uContentFromEye * eyeDir;
+        float lon = atan(c.x, -c.z);             // -π..π
+        float lat = asin(clamp(c.y, -1.0, 1.0)); // -π/2..π/2
+        if (uHasVideo) {
+            vec2 uv = vec2(lon / (2.0 * PI) + 0.5, lat / PI + 0.5);
+            col = texture(uVideo, (uTexMatrix * vec4(uv, 0.0, 1.0)).xy).rgb * uVideoGain;
+        } else {
+            col = vec3(0.08);
+        }
+        if (uGuide) {
+            float horizon = band(asin(clamp(w.y, -1.0, 1.0)), 2.5);
+            col = mix(col, vec3(1.0, 0.25, 0.2), horizon * 0.8);
+        }
     } else {
         // 眼距對準圖（nonius）：左眼只看到十字的上半與左半，右眼只看到下半與右半。
         // 鏡片間距正確時，兩半會在無限遠處接成一個完整的十字。
@@ -123,6 +175,37 @@ void main() {
                                  : step(0.015, ax) * step(ax, 0.22);
         col = mix(col, vec3(1.0), lineAx * vSeg);
         col = mix(col, vec3(1.0), lineAy * hSeg);
+    }
+
+    // ---- 字幕疊加（VR180/360 跟隨視線下方；Cinema 2D 固定在虛擬螢幕下方；預乘 alpha 疊加）----
+    if (uSubsOn) {
+        vec2 suv = vec2(0.0);
+        bool subsVisible = false;
+        if (uSubsSpace == 0) {
+            // 使用去畸變後的 te / uMaxTan，讓字幕套用鏡片畸變校正且保持在可視範圍內
+            vec2 ndc = te / uMaxTan;
+            vec2 rel = (ndc - uSubsOrigin.xy) / uSubsSize;
+            suv = vec2(rel.x * 0.5 + 0.5, 0.5 - rel.y * 0.5);
+            subsVisible = abs(rel.x) <= 1.0 && abs(rel.y) <= 1.0;
+        } else {
+            vec3 subsCenter = uSubsOrigin;
+            float sDenom = dot(uCinemaNormal, w);
+            if (abs(sDenom) > 1e-4) {
+                float sHit = dot(uCinemaNormal, subsCenter - rayOrigin) / sDenom;
+                if (sHit > 0.0) {
+                    vec3 hit = rayOrigin + sHit * w;
+                    vec3 d = hit - subsCenter;
+                    float lx = dot(d, uCinemaRight) / (uSubsSize.x * 0.5);
+                    float ly = dot(d, uCinemaUp) / (uSubsSize.y * 0.5);
+                    suv = vec2(lx * 0.5 + 0.5, 0.5 - ly * 0.5);
+                    subsVisible = abs(lx) <= 1.0 && abs(ly) <= 1.0;
+                }
+            }
+        }
+        if (subsVisible) {
+            vec4 s = texture(uSubsTex, suv);
+            col = col * (1.0 - s.a) + s.rgb;
+        }
     }
 
     // ---- 選單面板（世界固定；以預乘 alpha 疊加）與視線準星：選單關著時完全不算、不取樣 ----

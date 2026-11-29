@@ -1,6 +1,10 @@
 package com.example.vr180.render
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
@@ -8,9 +12,14 @@ import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.os.SystemClock
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.view.Surface
+import com.example.vr180.model.CinemaCalib
 import com.example.vr180.model.LensProfile
 import com.example.vr180.model.SceneCalib
+import com.example.vr180.model.SubtitleStyle
 import com.example.vr180.model.VerticalAlignment
 import com.example.vr180.tracking.HeadTracker
 import java.nio.ByteBuffer
@@ -30,14 +39,18 @@ class VrRenderer(
     private val onVideoSurface: (Surface) -> Unit,
 ) : GLSurfaceView.Renderer {
 
-    enum class Mode(val id: Int) { VIDEO(0), GRID(1), NONIUS(2), CENTER(3) }
+    enum class Mode(val id: Int) { VIDEO(0), GRID(1), NONIUS(2), CENTER(3), CINEMA(4), VIDEO_360(5) }
 
     @Volatile var lens: LensProfile = LensProfile.cardboardDefault()
     @Volatile var scene: SceneCalib = SceneCalib()
+    @Volatile var cinema: CinemaCalib = CinemaCalib()
+    @Volatile var videoAspect: Float = 16f / 9f
     @Volatile var pxPerMm: Float = 16f
     @Volatile var mode: Mode = Mode.VIDEO
     @Volatile var guide: Boolean = false
     @Volatile var hasVideo: Boolean = false
+    @Volatile var subtitleText: String = ""
+    @Volatile var subtitleStyle: SubtitleStyle = SubtitleStyle()
 
     /**
      * 切換影片時暫停取用新畫面，貼圖停在上一支的最後一格。舊解碼器關掉到新影片第一幀之間，
@@ -66,6 +79,25 @@ class VrRenderer(
     private var program = 0
     private var videoTex = 0
     private var uiTex = 0
+    private var subtitleTexId = 0
+    private var subtitleTexW = 0
+    private var subtitleTexH = 0
+    private var subtitleBitmap: Bitmap? = null
+    private var subtitleCanvas: Canvas? = null
+    private var lastDrawnSubtitleText = ""
+    private var lastDrawnSubtitleFontSize = -1f
+    private val subtitleFillPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = SubtitleStyle.DEFAULT_FONT_SIZE
+        style = Paint.Style.FILL
+    }
+    private val subtitleStrokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        textSize = SubtitleStyle.DEFAULT_FONT_SIZE
+        style = Paint.Style.STROKE
+        strokeWidth = 6f
+        strokeJoin = Paint.Join.ROUND
+    }
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
     @Volatile private var frameAvailable = false
@@ -87,11 +119,14 @@ class VrRenderer(
             "uVideo", "uUi", "uTexMatrix", "uWorldFromEye", "uContentFromEye", "uLensCenter",
             "uPxPerTan", "uK", "uMaxTan", "uVideoOffset", "uEye", "uMode", "uHasVideo", "uGuide",
             "uUiOn", "uUiF", "uUiR", "uUiU", "uUiHalf", "uVideoGain",
+            "uEyeOffset", "uCinemaCenter", "uCinemaHalf",
+            "uCinemaNormal", "uCinemaRight", "uCinemaUp",
+            "uSubsOn", "uSubsTex", "uSubsOrigin", "uSubsSize", "uSubsSpace",
         ).forEach { loc[it] = GLES30.glGetUniformLocation(program, it) }
 
-        val ids = IntArray(2)
-        GLES30.glGenTextures(2, ids, 0)
-        videoTex = ids[0]; uiTex = ids[1]
+        val ids = IntArray(3)
+        GLES30.glGenTextures(3, ids, 0)
+        videoTex = ids[0]; uiTex = ids[1]; subtitleTexId = ids[2]
 
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTex)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -107,6 +142,15 @@ class VrRenderer(
         // 先放一個 1x1 透明貼圖
         uiTexW = 0; uiTexH = 0
         uploadUi(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subtitleTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        subtitleTexW = 0; subtitleTexH = 0; lastDrawnSubtitleText = ""; lastDrawnSubtitleFontSize = -1f
+        drawSubtitleToBitmap("", subtitleStyle.fontSize)
+        uploadSubtitle()
 
         val st = SurfaceTexture(videoTex).apply { setOnFrameAvailableListener { frameAvailable = true } }
         surfaceTexture = st
@@ -145,7 +189,10 @@ class VrRenderer(
         val head = tracker.headMatrix(now)
         updateVideoGain(now)
 
-        val l = lens; val s = scene; val m = mode
+        val l = lens; val s = scene; val c = cinema; val m = mode
+        val aspect = videoAspect.coerceIn(0.25f, 4f)
+        val halfW = c.sizeM * 0.5f
+        val halfH = halfW / aspect
         val pxmm = pxPerMm
         val halfSep = l.interLensMm / 2f * pxmm
         val cy = when (l.alignment) {
@@ -169,12 +216,24 @@ class VrRenderer(
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glUseProgram(program)
 
+        val curSub = subtitleText
+        val subStyle = subtitleStyle
+        if (curSub != lastDrawnSubtitleText || subStyle.fontSize != lastDrawnSubtitleFontSize) {
+            lastDrawnSubtitleText = curSub
+            lastDrawnSubtitleFontSize = subStyle.fontSize
+            drawSubtitleToBitmap(curSub, subStyle.fontSize)
+            uploadSubtitle()
+        }
+
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTex)
         GLES30.glUniform1i(loc["uVideo"]!!, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTex)
         GLES30.glUniform1i(loc["uUi"]!!, 1)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subtitleTexId)
+        GLES30.glUniform1i(loc["uSubsTex"]!!, 2)
 
         GLES30.glUniformMatrix4fv(loc["uTexMatrix"]!!, 1, false, texMatrix, 0)
         GLES30.glUniformMatrix3fv(loc["uWorldFromEye"]!!, 1, true, head, 0)
@@ -190,6 +249,38 @@ class VrRenderer(
         GLES30.glUniform3fv(loc["uUiR"]!!, 1, uiR, 0)
         GLES30.glUniform3fv(loc["uUiU"]!!, 1, uiU, 0)
         GLES30.glUniform2fv(loc["uUiHalf"]!!, 1, uiHalf, 0)
+        val cyaw = rad(c.yawDeg)
+        val cpitch = rad(c.pitchDeg)
+        val cRot = M3.mul(M3.rotY(cyaw), M3.rotX(cpitch))
+        val worldCenter = M3.apply(cRot, c.offsetXM, c.offsetYM, -c.distanceM)
+        val worldNormal = M3.apply(cRot, 0f, 0f, 1f)
+        val worldRight = M3.apply(cRot, 1f, 0f, 0f)
+        val worldUp = M3.apply(cRot, 0f, 1f, 0f)
+        GLES30.glUniform3fv(loc["uCinemaCenter"]!!, 1, worldCenter, 0)
+        GLES30.glUniform3fv(loc["uCinemaNormal"]!!, 1, worldNormal, 0)
+        GLES30.glUniform3fv(loc["uCinemaRight"]!!, 1, worldRight, 0)
+        GLES30.glUniform3fv(loc["uCinemaUp"]!!, 1, worldUp, 0)
+        GLES30.glUniform2f(loc["uCinemaHalf"]!!, halfW, halfH)
+        val showSubs = curSub.isNotBlank() && (m == Mode.VIDEO || m == Mode.VIDEO_360 || m == Mode.CINEMA)
+        GLES30.glUniform1i(loc["uSubsOn"]!!, if (showSubs) 1 else 0)
+        if (m == Mode.CINEMA) {
+            val subsW = c.sizeM * 0.90f
+            val subsH = subsW * (SUB_BMP_H.toFloat() / SUB_BMP_W.toFloat())
+            val offRight = subStyle.posX * halfW
+            val offUp = subStyle.posY * halfH
+            GLES30.glUniform3f(
+                loc["uSubsOrigin"]!!,
+                worldCenter[0] + worldRight[0] * offRight + worldUp[0] * offUp,
+                worldCenter[1] + worldRight[1] * offRight + worldUp[1] * offUp,
+                worldCenter[2] + worldRight[2] * offRight + worldUp[2] * offUp,
+            )
+            GLES30.glUniform2f(loc["uSubsSize"]!!, subsW, subsH)
+            GLES30.glUniform1i(loc["uSubsSpace"]!!, 1)
+        } else {
+            GLES30.glUniform3f(loc["uSubsOrigin"]!!, subStyle.posX * 0.75f, subStyle.posY * 0.75f, 0f)
+            GLES30.glUniform2f(loc["uSubsSize"]!!, 0.80f, 0.40f)
+            GLES30.glUniform1i(loc["uSubsSpace"]!!, 0)
+        }
 
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quad)
@@ -208,6 +299,7 @@ class VrRenderer(
 
             GLES30.glViewport(eye * width / 2, 0, width / 2, height)
             GLES30.glUniform1i(loc["uEye"]!!, eye)
+            GLES30.glUniform3f(loc["uEyeOffset"]!!, side * (l.interLensMm * 0.0005f), 0f, 0f)
             GLES30.glUniform2f(loc["uLensCenter"]!!, cx, cyEye)
             GLES30.glUniform1f(loc["uVideoOffset"]!!, if (useRightHalf) 0.5f else 0f)
             GLES30.glUniformMatrix3fv(loc["uContentFromEye"]!!, 1, true, contentFromEye, 0)
@@ -252,7 +344,50 @@ class VrRenderer(
         return p
     }
 
+    private fun drawSubtitleToBitmap(text: String, fontSize: Float) {
+        val bmp = subtitleBitmap ?: Bitmap.createBitmap(SUB_BMP_W, SUB_BMP_H, Bitmap.Config.ARGB_8888).also {
+            subtitleBitmap = it
+            subtitleCanvas = Canvas(it)
+        }
+        val canvas = subtitleCanvas ?: return
+        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        if (text.isBlank()) return
+        val sz = fontSize.coerceIn(SubtitleStyle.MIN_FONT_SIZE, SubtitleStyle.MAX_FONT_SIZE)
+        subtitleFillPaint.textSize = sz
+        subtitleStrokePaint.textSize = sz
+        subtitleStrokePaint.strokeWidth = (sz * 0.13f).coerceAtLeast(4f)
+        val maxW = bmp.width - 64
+        val strokeLayout = StaticLayout.Builder.obtain(text, 0, text.length, subtitleStrokePaint, maxW)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setMaxLines(8)
+            .build()
+        val fillLayout = StaticLayout.Builder.obtain(text, 0, text.length, subtitleFillPaint, maxW)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setMaxLines(8)
+            .build()
+        val top = ((bmp.height - fillLayout.height) * 0.5f).coerceAtLeast(8f)
+        canvas.save()
+        canvas.translate(32f, top)
+        strokeLayout.draw(canvas)
+        fillLayout.draw(canvas)
+        canvas.restore()
+    }
+
+    private fun uploadSubtitle() {
+        val bmp = subtitleBitmap ?: return
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subtitleTexId)
+        if (bmp.width == subtitleTexW && bmp.height == subtitleTexH) {
+            GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, bmp)
+        } else {
+            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+            subtitleTexW = bmp.width
+            subtitleTexH = bmp.height
+        }
+    }
+
     private companion object {
         const val DIM_GAIN = 0.35f   // 切換影片時調暗到的亮度
+        const val SUB_BMP_W = 1024
+        const val SUB_BMP_H = 512
     }
 }

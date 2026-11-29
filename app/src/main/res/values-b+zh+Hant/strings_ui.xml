@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 手機端介面文字（繁體中文）。key 必須與 values/strings_ui.xml 完全一致。 -->
 <resources>
-    <string name="app_name">VR180 Player</string>
+    <string name="app_name">CJR VR</string>
     <string name="ui_screen_browser">影片</string>
     <string name="ui_screen_calib">螢幕尺寸校正</string>
     <string name="ui_screen_gyro">陀螺儀檢測</string>
     <string name="ui_screen_lenses">眼鏡設定檔</string>
     <string name="ui_screen_key_test">控制器按鍵測試</string>
-    <string name="ui_nav_back">‹ 返回</string>
+    <string name="ui_screen_about">關於</string>
+    <string name="ui_nav_sources">來源</string>
+    <string name="ui_nav_back">返回</string>
     <string name="ui_error_logon_failure">帳號或密碼錯誤</string>
     <string name="ui_error_account_disabled">這個帳號被停用或鎖定</string>
     <string name="ui_error_bad_share">找不到這個共用資料夾，請確認名稱</string>
@@ -32,15 +34,15 @@
     <string name="ui_home_password">密碼</string>
     <string name="ui_home_connecting">連線中…</string>
     <string name="ui_home_connect_failed">連線失敗：%1$s</string>
-    <string name="ui_home_permission_needed">需要「附近裝置／區域網路」權限才能連到 NAS。可到系統設定 › 應用程式 › VR180 Player › 權限 開啟。</string>
+    <string name="ui_home_permission_needed">需要「附近裝置／區域網路」權限才能連到 NAS。可到系統設定 › 應用程式 › CJR VR › 權限 開啟。</string>
     <string name="ui_home_local_hint">點一下開啟，長按可以修改或移除。本機資料夾可以在手機儲存空間、SD 卡、USB 隨身碟；只授權選定的資料夾。</string>
-    <string name="ui_home_add_folder">+ 本機資料夾</string>
-    <string name="ui_home_add_nas">+ NAS</string>
+    <string name="ui_home_add_folder">本機資料夾</string>
+    <string name="ui_home_add_nas">NAS</string>
     <string name="ui_home_sources_title">影片來源</string>
     <string name="ui_home_empty">還沒有影片來源，請新增 NAS 或本機資料夾。</string>
     <string name="ui_home_local">本機資料夾</string>
     <string name="ui_home_guest">訪客</string>
-    <string name="ui_home_settings">⚙ 設定</string>
+    <string name="ui_home_settings">設定</string>
     <string name="ui_screen_settings">設定</string>
     <string name="ui_edit">修改</string>
     <string name="ui_smb_search">搜尋區網</string>
@@ -145,4 +147,11 @@
     <string name="ui_log_axis_trigger">扳機按多深，App 只看按鍵，可忽略</string>
     <string name="ui_log_axis_unused">App 不使用</string>
     <string name="ui_log_axis">搖桿 %1$s %2$s %3$s · %4$s</string>
+    <string name="ui_about_version">Version %1$s</string>
+    <string name="ui_about_designed_by">Designed and developed by</string>
+    <string name="ui_about_copyright">© 2026 Carlos Junior</string>
+    <string name="ui_about_spec_modes">投影模式</string>
+    <string name="ui_about_spec_engine">渲染引擎</string>
+    <string name="ui_about_spec_sources">媒體來源</string>
+    <string name="ui_about_spec_subtitles">字幕支援</string>
 </resources>

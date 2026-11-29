@@ -80,18 +80,57 @@ data class LensProfile(
     }
 }
 
+/** 字幕外觀設定（字體大小與畫面位置），套用於 VR180 / 360° / Cinema 2D。 */
+data class SubtitleStyle(
+    val fontSize: Float = DEFAULT_FONT_SIZE,
+    val posX: Float = DEFAULT_POS_X,
+    val posY: Float = DEFAULT_POS_Y,
+) {
+    companion object {
+        const val DEFAULT_FONT_SIZE = 48f
+        const val MIN_FONT_SIZE = 24f
+        const val MAX_FONT_SIZE = 84f
+        const val DEFAULT_POS_X = 0f
+        const val DEFAULT_POS_Y = -0.65f
+    }
+}
+
 /** 手機本身的校正：螢幕實際尺寸、陀螺儀漂移、延遲預測。 */
 data class DeviceCalib(
     val pxPerMm: Float = 0f,            // 0 = 尚未校正，改用系統回報的 DPI
     val yawDriftDegPerSec: Float = 0f,  // 靜置量測到的水平漂移速率
     val predictionMs: Float = 25f,      // 頭部方向往前預測的時間
     val fullRecenter: Boolean = false,  // 置中方式：false = 只轉水平，true = 全方向（躺著看）
+    val dwellEnabled: Boolean = true,   // 凝視點擊：預設開啟（使用者可在設定中關閉）
+    val dwellMs: Long = 1200L,          // 凝視觸發時間（毫秒）
+    val video360Enabled: Boolean = false, // 360° 單眼模式：預設關閉
+    val subtitlesEnabled: Boolean = true, // SRT 字幕開關：預設開啟
+    val subtitleFontSize: Float = SubtitleStyle.DEFAULT_FONT_SIZE,
+    val subtitlePosX: Float = SubtitleStyle.DEFAULT_POS_X,
+    val subtitlePosY: Float = SubtitleStyle.DEFAULT_POS_Y,
 ) {
+    val subtitleStyle: SubtitleStyle
+        get() = SubtitleStyle(subtitleFontSize, subtitlePosX, subtitlePosY)
+
+    fun withSubtitleStyle(style: SubtitleStyle) = copy(
+        subtitleFontSize = style.fontSize,
+        subtitlePosX = style.posX,
+        subtitlePosY = style.posY,
+    )
+
     fun toJson(): JSONObject = JSONObject()
         .put("pxPerMm", pxPerMm.toDouble())
         .put("yawDriftDegPerSec", yawDriftDegPerSec.toDouble())
         .put("predictionMs", predictionMs.toDouble())
         .put("fullRecenter", fullRecenter)
+        .put("dwellEnabled", dwellEnabled)
+        .put("dwellDefaultV2", true)
+        .put("dwellMs", dwellMs)
+        .put("video360Enabled", video360Enabled)
+        .put("subtitlesEnabled", subtitlesEnabled)
+        .put("subtitleFontSize", subtitleFontSize.toDouble())
+        .put("subtitlePosX", subtitlePosX.toDouble())
+        .put("subtitlePosY", subtitlePosY.toDouble())
 
     companion object {
         fun fromJson(o: JSONObject) = DeviceCalib(
@@ -99,6 +138,14 @@ data class DeviceCalib(
             yawDriftDegPerSec = o.optDouble("yawDriftDegPerSec", 0.0).toFloat(),
             predictionMs = o.optDouble("predictionMs", 25.0).toFloat(),
             fullRecenter = o.optBoolean("fullRecenter", false),
+            // 舊版 device.json（尚未有 dwellDefaultV2）預設為關閉；升級後改為預設開啟，使用者主動關閉後才會保留 false
+            dwellEnabled = if (o.optBoolean("dwellDefaultV2", false)) o.optBoolean("dwellEnabled", true) else true,
+            dwellMs = o.optLong("dwellMs", 1200L),
+            video360Enabled = o.optBoolean("video360Enabled", false),
+            subtitlesEnabled = o.optBoolean("subtitlesEnabled", true),
+            subtitleFontSize = o.optDouble("subtitleFontSize", SubtitleStyle.DEFAULT_FONT_SIZE.toDouble()).toFloat(),
+            subtitlePosX = o.optDouble("subtitlePosX", SubtitleStyle.DEFAULT_POS_X.toDouble()).toFloat(),
+            subtitlePosY = o.optDouble("subtitlePosY", SubtitleStyle.DEFAULT_POS_Y.toDouble()).toFloat(),
         )
     }
 }
@@ -128,6 +175,38 @@ data class SceneCalib(
             eyeVerticalDeg = o.optDouble("eyeVerticalDeg", 0.0).toFloat(),
             convergenceDeg = o.optDouble("convergenceDeg", 0.0).toFloat(),
             swapEyes = o.optBoolean("swapEyes", false),
+        )
+    }
+}
+
+/** Cinema 2D 虛擬螢幕設定（與 VR180 場景校正獨立）。 */
+data class CinemaCalib(
+    val sizeM: Float = 3.2f,
+    val distanceM: Float = 3.0f,
+    val offsetXM: Float = 0f,
+    val offsetYM: Float = 0f,
+    val yawDeg: Float = 0f,
+    val pitchDeg: Float = 0f,
+    val enabled: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("sizeM", sizeM.toDouble())
+        .put("distanceM", distanceM.toDouble())
+        .put("offsetXM", offsetXM.toDouble())
+        .put("offsetYM", offsetYM.toDouble())
+        .put("yawDeg", yawDeg.toDouble())
+        .put("pitchDeg", pitchDeg.toDouble())
+        .put("enabled", enabled)
+
+    companion object {
+        fun fromJson(o: JSONObject) = CinemaCalib(
+            sizeM = o.optDouble("sizeM", 3.2).toFloat(),
+            distanceM = o.optDouble("distanceM", 3.0).toFloat(),
+            offsetXM = o.optDouble("offsetXM", 0.0).toFloat(),
+            offsetYM = o.optDouble("offsetYM", 0.0).toFloat(),
+            yawDeg = o.optDouble("yawDeg", 0.0).toFloat(),
+            pitchDeg = o.optDouble("pitchDeg", 0.0).toFloat(),
+            enabled = o.optBoolean("enabled", false),
         )
     }
 }

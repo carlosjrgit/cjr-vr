@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 手機端介面文字（預設語言：英文）。key 必須與 values-b+zh+Hant/strings_ui.xml 完全一致；用詞依 UI glossary。 -->
 <resources>
-    <string name="app_name">VR180 Player</string>
+    <string name="app_name">CJR VR</string>
     <string name="ui_screen_browser">Videos</string>
     <string name="ui_screen_calib">Screen size calibration</string>
     <string name="ui_screen_gyro">Gyro check</string>
     <string name="ui_screen_lenses">Viewer profiles</string>
     <string name="ui_screen_key_test">Controller test</string>
-    <string name="ui_nav_back">‹ Back</string>
+    <string name="ui_screen_about">About</string>
+    <string name="ui_nav_sources">Sources</string>
+    <string name="ui_nav_back">Back</string>
     <string name="ui_error_logon_failure">Wrong username or password</string>
     <string name="ui_error_account_disabled">This account is disabled or locked</string>
     <string name="ui_error_bad_share">Shared folder not found. Check the name</string>
@@ -32,15 +34,15 @@
     <string name="ui_home_password">Password</string>
     <string name="ui_home_connecting">Connecting…</string>
     <string name="ui_home_connect_failed">Connection failed: %1$s</string>
-    <string name="ui_home_permission_needed">The “Nearby devices / Local network” permission is required to reach the NAS. You can enable it in System settings › Apps › VR180 Player › Permissions.</string>
+    <string name="ui_home_permission_needed">The “Nearby devices / Local network” permission is required to reach the NAS. You can enable it in System settings › Apps › CJR VR › Permissions.</string>
     <string name="ui_home_local_hint">Tap a source to open it; long-press to edit or remove. Local folders can be on phone storage, SD cards or USB drives; only the folder you choose is shared with the app.</string>
-    <string name="ui_home_add_folder">+ Local folder</string>
-    <string name="ui_home_add_nas">+ NAS</string>
+    <string name="ui_home_add_folder">Local folder</string>
+    <string name="ui_home_add_nas">NAS</string>
     <string name="ui_home_sources_title">Video sources</string>
     <string name="ui_home_empty">No sources yet. Add a NAS or a local folder.</string>
     <string name="ui_home_local">Local folder</string>
     <string name="ui_home_guest">Guest</string>
-    <string name="ui_home_settings">⚙ Settings</string>
+    <string name="ui_home_settings">Settings</string>
     <string name="ui_screen_settings">Settings</string>
     <string name="ui_edit">Edit</string>
     <string name="ui_smb_search">Search local network</string>
@@ -145,4 +147,11 @@
     <string name="ui_log_axis_trigger">Trigger depth; the app only reads buttons, safe to ignore</string>
     <string name="ui_log_axis_unused">Not used by the app</string>
     <string name="ui_log_axis">Stick %1$s %2$s %3$s · %4$s</string>
+    <string name="ui_about_version">Version %1$s</string>
+    <string name="ui_about_designed_by">Designed and developed by</string>
+    <string name="ui_about_copyright">© 2026 Carlos Junior</string>
+    <string name="ui_about_spec_modes">Projection modes</string>
+    <string name="ui_about_spec_engine">Render engine</string>
+    <string name="ui_about_spec_sources">Media sources</string>
+    <string name="ui_about_spec_subtitles">Subtitles</string>
 </resources>

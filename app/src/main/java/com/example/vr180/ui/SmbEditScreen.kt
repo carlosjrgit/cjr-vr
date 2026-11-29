@@ -2,20 +2,23 @@ package com.example.vr180.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -24,11 +27,13 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.vr180.R
 import com.example.vr180.data.ProfileStore
@@ -36,6 +41,17 @@ import com.example.vr180.model.SmbConnection
 import com.example.vr180.model.SmbProfile
 import com.example.vr180.smb.LocalNetworkPermission
 import com.example.vr180.smb.SmbDiscovery
+import com.example.vr180.ui.theme.CjrColors
+import com.example.vr180.ui.theme.CjrDivider
+import com.example.vr180.ui.theme.CjrFonts
+import com.example.vr180.ui.theme.CjrGhostButton
+import com.example.vr180.ui.theme.CjrPrimaryButton
+import com.example.vr180.ui.theme.CjrSecondaryButton
+import com.example.vr180.ui.theme.CjrSpacing
+import com.example.vr180.ui.theme.CjrStatusBanner
+import com.example.vr180.ui.theme.CjrSurfaceCard
+import com.example.vr180.ui.theme.CjrTextField
+import com.example.vr180.ui.theme.PhosphorIcons
 import kotlinx.coroutines.delay
 import java.util.UUID
 
@@ -43,6 +59,7 @@ import java.util.UUID
 private const val SEARCH_MS = 8_000L
 
 /** 新增或修改一組 NAS 連線。profileId 為 null 是新增。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SmbEditScreen(store: ProfileStore, profileId: String?, onDone: () -> Unit) {
     val context = LocalContext.current
@@ -90,10 +107,15 @@ fun SmbEditScreen(store: ProfileStore, profileId: String?, onDone: () -> Unit) {
     }
 
     Column(
-        Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(CjrSpacing.Lg),
+        verticalArrangement = Arrangement.spacedBy(CjrSpacing.Md),
     ) {
-        OutlinedButton(
+        CjrSecondaryButton(
+            text = stringResource(if (searching) R.string.ui_smb_searching else R.string.ui_smb_search),
+            icon = PhosphorIcons.MagnifyingGlass,
             enabled = !searching,
             modifier = Modifier.fillMaxWidth(),
             onClick = {
@@ -101,40 +123,107 @@ fun SmbEditScreen(store: ProfileStore, profileId: String?, onDone: () -> Unit) {
                 if (LocalNetworkPermission.granted(context)) { found.clear(); searching = true }
                 else permissionLauncher.launch(LocalNetworkPermission.NAME)
             },
-        ) { Text(stringResource(if (searching) R.string.ui_smb_searching else R.string.ui_smb_search)) }
-        found.forEach { f ->
-            TextButton(onClick = { host = f.ip }, modifier = Modifier.fillMaxWidth()) {
-                Text("${f.name}  ${f.ip}", Modifier.fillMaxWidth())
+        )
+
+        if (found.isNotEmpty()) {
+            CjrSurfaceCard(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(0.dp),
+            ) {
+                found.forEachIndexed { idx, f ->
+                    if (idx > 0) CjrDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { host = f.ip }
+                            .padding(horizontal = CjrSpacing.Lg, vertical = CjrSpacing.Md),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Md),
+                    ) {
+                        Icon(
+                            imageVector = PhosphorIcons.HardDrivesRegular,
+                            contentDescription = null,
+                            tint = CjrColors.Accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = f.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = CjrColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = f.ip,
+                            style = CjrFonts.MonoSmall,
+                            color = CjrColors.Accent,
+                        )
+                    }
+                }
             }
         }
+
         if (searched && !searching && found.isEmpty()) {
-            Text(stringResource(R.string.ui_smb_found_none), style = MaterialTheme.typography.bodySmall)
+            Text(
+                text = stringResource(R.string.ui_smb_found_none),
+                style = MaterialTheme.typography.bodySmall,
+                color = CjrColors.TextSecondary,
+            )
         }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        error?.let { CjrStatusBanner(message = it, isError = true) }
 
-        OutlinedTextField(host, { host = it.trim() }, Modifier.fillMaxWidth(),
-            label = { Text(stringResource(R.string.ui_home_host)) }, singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
-        OutlinedTextField(share, { share = it.trim() }, Modifier.fillMaxWidth(),
-            label = { Text(stringResource(R.string.ui_home_share)) }, singleLine = true)
-        OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(),
-            label = { Text(stringResource(R.string.ui_home_user)) }, singleLine = true)
-        OutlinedTextField(pass, { pass = it }, Modifier.fillMaxWidth(),
-            label = { Text(stringResource(R.string.ui_home_password)) }, singleLine = true,
+        CjrTextField(
+            value = host,
+            onValueChange = { host = it.trim() },
+            label = stringResource(R.string.ui_home_host),
+            monospace = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+        )
+        CjrTextField(
+            value = share,
+            onValueChange = { share = it.trim() },
+            label = stringResource(R.string.ui_home_share),
+            monospace = true,
+        )
+        CjrTextField(
+            value = user,
+            onValueChange = { user = it },
+            label = stringResource(R.string.ui_home_user),
+        )
+        CjrTextField(
+            value = pass,
+            onValueChange = { pass = it },
+            label = stringResource(R.string.ui_home_password),
             visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-        OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(),
-            label = { Text(stringResource(R.string.ui_smb_name)) }, singleLine = true)
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        )
+        CjrTextField(
+            value = name,
+            onValueChange = { name = it },
+            label = stringResource(R.string.ui_smb_name),
+        )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(enabled = host.isNotBlank() && share.isNotBlank(), onClick = { save() }) {
-                Text(stringResource(R.string.ui_save))
-            }
+        FlowRow(
+            modifier = Modifier.padding(top = CjrSpacing.Xs),
+            horizontalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
+            verticalArrangement = Arrangement.spacedBy(CjrSpacing.Sm),
+        ) {
+            CjrPrimaryButton(
+                text = stringResource(R.string.ui_save),
+                enabled = host.isNotBlank() && share.isNotBlank(),
+                onClick = { save() },
+            )
             if (existing != null) {
-                TextButton(onClick = {
-                    store.saveSmbProfiles(store.loadSmbProfiles().filter { it.id != existing.id })
-                    onDone()
-                }) { Text(stringResource(R.string.ui_delete)) }
+                CjrGhostButton(
+                    text = stringResource(R.string.ui_delete),
+                    icon = PhosphorIcons.Trash,
+                    contentColor = CjrColors.Error,
+                    onClick = {
+                        store.saveSmbProfiles(store.loadSmbProfiles().filter { it.id != existing.id })
+                        onDone()
+                    },
+                )
             }
         }
     }
